@@ -3,6 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -274,6 +275,8 @@ enum Step {
     PdfExport(std::path::PathBuf),
     /// Действие при активной ячейке: touch, delete, save, below.
     CellCheck(String),
+    /// Через сколько появились все картинки: в просмотре, затем в редакторе.
+    ImagesReady,
     Quit,
 }
 
@@ -413,6 +416,12 @@ fn start_bench(ctx: Ctx) {
             steps.push(Step::EditorAt(line.parse().unwrap_or(0)));
             steps.push(Step::DiskAppend);
         }
+    }
+    // VERST_BENCH_IMAGES_READY="заметка"
+    if let Some(path) = std::env::var_os("VERST_BENCH_IMAGES_READY") {
+        steps.push(Step::Go(std::path::PathBuf::from(path), 0));
+        steps.push(Step::ImagesReady);
+        steps.push(Step::ImagesReady);
     }
     // VERST_BENCH_CELL_CHECK="файл@действие;…"
     if let Ok(list) = std::env::var("VERST_BENCH_CELL_CHECK") {
@@ -997,6 +1006,47 @@ fn run_steps(ctx: Ctx, mut steps: Vec<Step>) {
             ctx.toggle_view_mode();
             glib::timeout_add_local_once(Duration::from_millis(settle_ms()), move || {
                 report_mode_place(ctx, "переключение".to_string(), steps);
+            });
+        }
+        Step::ImagesReady => {
+            let edit = ctx.state.borrow().view_mode == text_workspace::session::ViewMode::Edit;
+            ctx.toggle_view_mode();
+            let steps = Rc::new(RefCell::new(Some(steps)));
+            let begun = Instant::now();
+            glib::timeout_add_local(Duration::from_millis(50), move || {
+                if steps.borrow().is_none() {
+                    return glib::ControlFlow::Break;
+                }
+                let done = {
+                    let ctx = ctx.clone();
+                    let steps = steps.clone();
+                    move |ready: bool, note: String| {
+                        if !ready && begun.elapsed() < Duration::from_secs(60) {
+                            return;
+                        }
+                        if let Some(steps) = steps.borrow_mut().take() {
+                            eprintln!(
+                                "PROF images_ready {}: {} мс {note}",
+                                if edit { "просмотр" } else { "редактор" },
+                                begun.elapsed().as_millis()
+                            );
+                            run_steps(ctx.clone(), steps);
+                        }
+                    }
+                };
+                if edit {
+                    ctx.eval_preview(
+                        "(function(){var a=[...document.images];return a.length&&a.every(i=>i.complete&&i.naturalWidth)?a.length:0})()",
+                        move |value| {
+                            let count = value.map(|v| v.to_int32()).unwrap_or(0);
+                            done(count > 0, format!("картинок {count}"));
+                        },
+                    );
+                } else {
+                    let (shown, all) = ctx.live_images_shown();
+                    done(all > 0 && shown == all, format!("картинок {shown} из {all}"));
+                }
+                glib::ControlFlow::Continue
             });
         }
         Step::CellCheck(what) => {

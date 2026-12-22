@@ -12,16 +12,37 @@ use std::path::{Path, PathBuf};
 /// Ширина уменьшенной копии: с запасом на экран с масштабом 200 %.
 pub const LIGHT_WIDTH: u32 = 2400;
 
+/// Больше этого не разжимаем вовсе: PNG в несколько сотен килобайт может
+/// развернуться в десятки гигабайт и уронить систему.
+pub const MAX_PIXELS: u64 = 300_000_000;
+
 /// Меньше этого числа точек картинка разжимается быстро.
 const HEAVY_PIXELS: u64 = 4_000_000;
+
+/// Около 200 МБ в памяти.
+const HUGE_PIXELS: u64 = 50_000_000;
 
 /// Схема адресов, по которой страница получает уменьшенную копию.
 pub const LIGHT_SCHEME: &str = "verst-img";
 
 /// Картинку пора показывать уменьшенной. Высокая и узкая (снимок длинной
 /// страницы) не подходит: её ширина и так помещается на экран.
-pub fn is_heavy((width, height): (u32, u32)) -> bool {
-    width > LIGHT_WIDTH && u64::from(width) * u64::from(height) > HEAVY_PIXELS
+pub fn is_heavy(size: (u32, u32)) -> bool {
+    let count = pixels(size);
+    (size.0 > LIGHT_WIDTH && count > HEAVY_PIXELS) || count > HUGE_PIXELS
+}
+
+/// Очень большая картинка: такие разжимаются по одной.
+pub fn is_huge(size: (u32, u32)) -> bool {
+    pixels(size) > HUGE_PIXELS
+}
+
+pub fn is_too_big(size: (u32, u32)) -> bool {
+    pixels(size) > MAX_PIXELS
+}
+
+fn pixels((width, height): (u32, u32)) -> u64 {
+    u64::from(width) * u64::from(height)
 }
 
 /// Размер, вписанный в рамку, без увеличения.
@@ -180,7 +201,14 @@ fn prepare_tag(
     let path = local_path(&tag[start..end], base)?;
     let size = look(&path)?;
     let src = if is_heavy(size) {
-        format!("{LIGHT_SCHEME}:{}", encode_path(&path)?)
+        // Время файла в адресе: изменённую картинку WebKit не возьмёт из кэша.
+        let time = std::fs::metadata(&path)
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|time| format!("?{}", time.as_millis()))
+            .unwrap_or_default();
+        format!("{LIGHT_SCHEME}:{}{time}", encode_path(&path)?)
     } else {
         tag[start..end].to_string()
     };
@@ -309,6 +337,9 @@ mod tests {
         assert!(is_heavy((4000, 3000)));
         assert!(!is_heavy((3111, 232)));
         assert!(!is_heavy((1000, 20000)));
+        assert!(is_heavy((1000, 60000)) && is_huge((1000, 60000)));
+        assert!(!is_huge((8000, 6000)));
+        assert!(is_too_big((30000, 30000)) && !is_too_big((36960, 3132)));
         assert_eq!(fit((36960, 3132), 600, 320), (600, 51));
         assert_eq!(fit((100, 50), 600, 320), (100, 50));
         assert_eq!(fit((1000, 2000), 600, 320), (160, 320));

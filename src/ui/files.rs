@@ -27,6 +27,13 @@ impl Ctx {
         if self.focused_path().as_deref() != Some(path.as_path()) && self.any_table_cell_focused() {
             self.deactivate_table_cells();
         }
+        // Ещё не выполненные прокрутка и смена режима относятся к прежнему файлу.
+        if self.focused_path().as_deref() != Some(path.as_path()) {
+            let mut state = self.state.borrow_mut();
+            state.mode_tick += 1;
+            state.preview_jump = None;
+            state.mode_from = None;
+        }
         let text_file = kind::is_text(&path);
         if text_file {
             if let Err(message) = self.ensure_buffer(&path) {

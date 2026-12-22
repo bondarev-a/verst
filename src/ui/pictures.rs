@@ -11,17 +11,22 @@ use gtk4::prelude::*;
 use gtk4::{gdk, gio, glib};
 use text_workspace::pictures::{self, LIGHT_WIDTH};
 
-/// Предел для уменьшенных копий (сжатые PNG) и для миниатюр редактора.
+/// Предел для уменьшенных копий (в сжатом виде) и для миниатюр редактора.
 const LIGHT_CACHE_BYTES: usize = 48 * 1024 * 1024;
 const THUMB_CACHE_BYTES: usize = 48 * 1024 * 1024;
 
 /// Миниатюра в редакторе не выше этого, чтобы текст рядом был виден.
 const THUMB_HEIGHT: u32 = 320;
 
-type Light = (PathBuf, SystemTime, glib::Bytes);
+/// Сжатая уменьшенная копия и её тип.
+type Copy = (glib::Bytes, &'static str);
+type Light = (PathBuf, SystemTime, Copy);
 
-/// Замок держится на всё время разжатия: две схемы по 400 МБ сразу не нужны.
 static LIGHT: Mutex<Vec<Light>> = Mutex::new(Vec::new());
+
+/// Держится на время разжатия очень большой картинки: две схемы по 400 МБ
+/// сразу не нужны. Обычные фотографии разжимаются одновременно.
+static HUGE: Mutex<()> = Mutex::new(());
 
 type Thumb = (PathBuf, SystemTime, (u32, u32), gdk::Texture);
 
@@ -48,35 +53,101 @@ fn trim<T>(cache: &mut Vec<T>, limit: usize, bytes: impl Fn(&T) -> usize) {
     }
 }
 
-/// Уменьшенная копия тяжёлой картинки в PNG. Работает долго, вызывать в фоне.
-fn light_png(path: &Path) -> Option<glib::Bytes> {
-    let time = modified(path)?;
+fn cached_light(path: &Path, time: SystemTime) -> Option<Copy> {
     let mut cache = LIGHT.lock().unwrap_or_else(|broken| broken.into_inner());
-    if let Some(at) = cache.iter().position(|(p, t, _)| p == path && *t == time) {
-        let entry = cache.remove(at);
-        let bytes = entry.2.clone();
-        cache.push(entry);
-        return Some(bytes);
-    }
-    let pixbuf = Pixbuf::from_file_at_scale(path, LIGHT_WIDTH as i32, -1, true).ok()?;
-    let pixbuf = pixbuf.apply_embedded_orientation().unwrap_or(pixbuf);
-    let bytes = glib::Bytes::from_owned(pixbuf.save_to_bufferv("png", &[]).ok()?);
-    cache.retain(|(p, _, _)| p != path);
-    cache.push((path.to_path_buf(), time, bytes.clone()));
-    trim(&mut cache, LIGHT_CACHE_BYTES, |(_, _, b)| b.len());
-    Some(bytes)
+    let at = cache.iter().position(|(p, t, _)| p == path && *t == time)?;
+    let entry = cache.remove(at);
+    let copy = entry.2.clone();
+    cache.push(entry);
+    Some(copy)
 }
 
-fn decode_thumb(path: &Path, heavy: bool, (width, height): (u32, u32)) -> Option<Pixels> {
-    let (width, height) = (width as i32, height as i32);
-    let pixbuf = if heavy {
-        let stream = gio::MemoryInputStream::from_bytes(&light_png(path)?);
-        Pixbuf::from_stream_at_scale(&stream, width, height, true, gio::Cancellable::NONE)
+/// Разжать в рамку. EXIF-поворот учитывается до уменьшения, иначе снимок,
+/// снятый боком, выходил мельче рамки.
+fn decode_at(path: &Path, size: Option<(u32, u32)>, width: i32, height: i32) -> Option<Pixbuf> {
+    let turned = size.is_some_and(|(w, h)| {
+        Pixbuf::file_info(path)
+            .is_some_and(|(_, raw_w, raw_h)| w != h && (raw_w as u32, raw_h as u32) == (h, w))
+    });
+    let (width, height) = if turned {
+        (height, width)
     } else {
-        Pixbuf::from_file_at_scale(path, width, height, true)
+        (width, height)
+    };
+    let pixbuf = Pixbuf::from_file_at_scale(path, width, height, true).ok()?;
+    Some(pixbuf.apply_embedded_orientation().unwrap_or(pixbuf))
+}
+
+/// Уменьшенная копия тяжёлой картинки. Работает долго, вызывать в фоне.
+/// Без прозрачности — JPEG: он сжимается вчетверо быстрее PNG и меньше.
+fn light_copy(path: &Path) -> Option<Copy> {
+    let time = modified(path)?;
+    if let Some(copy) = cached_light(path, time) {
+        return Some(copy);
+    }
+    let size = pictures::size(path)?;
+    if !pictures::is_heavy(size) || pictures::is_too_big(size) {
+        return None;
+    }
+    let _alone =
+        pictures::is_huge(size).then(|| HUGE.lock().unwrap_or_else(|broken| broken.into_inner()));
+    // Пока ждали очереди, копию мог сделать другой поток.
+    if let Some(copy) = cached_light(path, time) {
+        return Some(copy);
+    }
+    let pixbuf = decode_at(path, Some(size), LIGHT_WIDTH.min(size.0) as i32, -1)?;
+    let png = |pixbuf: &Pixbuf| {
+        pixbuf
+            .save_to_bufferv("png", &[("compression", "2")])
+            .map(|bytes| (glib::Bytes::from_owned(bytes), "image/png"))
+    };
+    let copy = if pixbuf.has_alpha() {
+        png(&pixbuf)
+    } else {
+        pixbuf
+            .save_to_bufferv("jpeg", &[("quality", "88")])
+            .map(|bytes| (glib::Bytes::from_owned(bytes), "image/jpeg"))
+            .or_else(|_| png(&pixbuf))
     }
     .ok()?;
-    let pixbuf = pixbuf.apply_embedded_orientation().unwrap_or(pixbuf);
+    let mut cache = LIGHT.lock().unwrap_or_else(|broken| broken.into_inner());
+    cache.retain(|(p, _, _)| p != path);
+    cache.push((path.to_path_buf(), time, copy.clone()));
+    trim(&mut cache, LIGHT_CACHE_BYTES, |(_, _, (b, _))| b.len());
+    Some(copy)
+}
+
+/// Миниатюра. `known` — размер из заголовка; у WebP и SVG он неизвестен, и
+/// рамка считается здесь по их собственному размеру.
+fn decode_thumb(
+    path: &Path,
+    known: Option<(u32, u32)>,
+    wanted: (u32, u32),
+    limit: (u32, u32),
+) -> Option<Pixels> {
+    if known.is_some_and(pictures::is_too_big) {
+        return None;
+    }
+    let (width, height) = match known {
+        Some(_) => wanted,
+        None => {
+            let (_, w, h) = Pixbuf::file_info(path)?;
+            let own = (w.max(1) as u32, h.max(1) as u32);
+            if pictures::is_too_big(own) {
+                return None;
+            }
+            pictures::fit(own, limit.0, limit.1)
+        }
+    };
+    let (width, height) = (width as i32, height as i32);
+    // JPEG уменьшается уже при разжатии, поэтому копия нужна только очень
+    // большим картинкам: она пригодится и странице просмотра.
+    let pixbuf = if known.is_some_and(pictures::is_huge) {
+        let stream = gio::MemoryInputStream::from_bytes(&light_copy(path)?.0);
+        Pixbuf::from_stream_at_scale(&stream, width, height, true, gio::Cancellable::NONE).ok()?
+    } else {
+        decode_at(path, known, width, height)?
+    };
     Some(Pixels {
         bytes: pixbuf.read_pixel_bytes(),
         width: pixbuf.width(),
@@ -130,35 +201,74 @@ fn keep_thumb(path: &Path, time: SystemTime, size: (u32, u32), texture: &gdk::Te
 /// заголовка файла, сама картинка появляется, когда разожмётся.
 pub(super) fn thumb_widget(path: Option<&Path>, max_width: u32, scale: u32) -> gtk4::Widget {
     let host = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    fill_thumb(&host, path, max_width, scale);
+    host.upcast()
+}
+
+/// Показать картинку в `host` под новую ширину. Прежняя остаётся на экране,
+/// пока не готова новая.
+pub(super) fn fill_thumb(host: &gtk4::Box, path: Option<&Path>, max_width: u32, scale: u32) {
+    let old = host
+        .first_child()
+        .and_then(|child| child.downcast::<gtk4::Picture>().ok());
     let Some((path, time)) = path
         .filter(|path| path.is_file())
         .and_then(|path| Some((path.to_path_buf(), modified(path)?)))
     else {
-        host.append(&missing_label());
-        return host.upcast();
+        if host.first_child().is_none() {
+            host.append(&missing_label());
+        }
+        return;
     };
     let known = pictures::size(&path);
-    // Размер неизвестен (SVG, WebP): рамка целиком, размер станет известен потом.
-    let shown = pictures::fit(
-        known.unwrap_or((max_width, THUMB_HEIGHT)),
-        max_width,
-        THUMB_HEIGHT,
-    );
-    let wanted = (shown.0 * scale.max(1), shown.1 * scale.max(1));
-    let picture = gtk4::Picture::new();
-    picture.set_can_shrink(true);
-    picture.set_content_fit(gtk4::ContentFit::Contain);
-    picture.set_size_request(shown.0 as i32, shown.1 as i32);
-    host.append(&picture);
-    if let Some(texture) = cached_thumb(&path, time, wanted) {
-        picture.set_paintable(Some(&texture));
-        return host.upcast();
+    // Размер WebP и SVG станет известен после разжатия: пока место с запасом.
+    let shown = match known {
+        Some(size) => pictures::fit(size, max_width, THUMB_HEIGHT),
+        None => (max_width, THUMB_HEIGHT),
+    };
+    let scale = scale.max(1);
+    let wanted = (shown.0 * scale, shown.1 * scale);
+    if let Some(old) = &old {
+        if known.is_some() && (old.width_request(), old.height_request()) == size_of(shown) {
+            return;
+        }
     }
-    let heavy = known.is_some_and(pictures::is_heavy);
-    let weak = host.downgrade();
+    let picture = old.unwrap_or_else(|| {
+        let picture = gtk4::Picture::new();
+        picture.set_can_shrink(true);
+        picture.set_content_fit(gtk4::ContentFit::Contain);
+        host.append(&picture);
+        picture
+    });
+    let place = move |picture: &gtk4::Picture, texture: &gdk::Texture| {
+        let shown = match known {
+            Some(_) => shown,
+            None => (
+                (texture.width() as u32 / scale).max(1),
+                (texture.height() as u32 / scale).max(1),
+            ),
+        };
+        let (width, height) = size_of(shown);
+        picture.set_size_request(width, height);
+        picture.set_paintable(Some(texture));
+    };
+    if let Some(texture) = cached_thumb(&path, time, wanted) {
+        place(&picture, &texture);
+        return;
+    }
+    if known.is_some() {
+        let (width, height) = size_of(shown);
+        picture.set_size_request(width, height);
+    }
+    // Последний запрос для этого виджета: ширина могла смениться ещё раз.
+    let mark = next_mark();
+    picture.set_widget_name(&mark);
+    let weak = picture.downgrade();
+    let host = host.downgrade();
     glib::spawn_future_local(async move {
         let file = path.clone();
-        let pixels = gio::spawn_blocking(move || decode_thumb(&file, heavy, wanted))
+        let limit = (max_width * scale, THUMB_HEIGHT * scale);
+        let pixels = gio::spawn_blocking(move || decode_thumb(&file, known, wanted, limit))
             .await
             .ok()
             .flatten();
@@ -166,18 +276,35 @@ pub(super) fn thumb_widget(path: Option<&Path>, max_width: u32, scale: u32) -> g
         if let Some(texture) = &texture {
             keep_thumb(&path, time, wanted, texture);
         }
-        let Some(host) = weak.upgrade() else {
+        let (Some(picture), Some(host)) = (weak.upgrade(), host.upgrade()) else {
             return;
         };
+        if picture.widget_name() != mark {
+            return;
+        }
         match texture {
-            Some(texture) => picture.set_paintable(Some(&texture)),
+            Some(texture) => place(&picture, &texture),
             None => {
                 host.remove(&picture);
                 host.append(&missing_label());
             }
         }
     });
-    host.upcast()
+}
+
+fn size_of((width, height): (u32, u32)) -> (i32, i32) {
+    (width as i32, height as i32)
+}
+
+/// Новая метка запроса: ответ с устаревшей меткой не показывается.
+fn next_mark() -> String {
+    thread_local! {
+        static COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    COUNT.with(|count| {
+        count.set(count.get() + 1);
+        format!("image-{}", count.get())
+    })
 }
 
 fn missing_label() -> gtk4::Label {
@@ -189,27 +316,31 @@ fn missing_label() -> gtk4::Label {
 /// Открытый файл-картинка. Тяжёлая показывается уменьшенной: в окно она всё
 /// равно вписана целиком.
 pub(super) fn show_file(picture: &gtk4::Picture, path: &Path) {
-    if !pictures::size(path).is_some_and(pictures::is_heavy) {
+    // Метка есть у каждого показа, и у лёгкой картинки тоже: иначе огромная,
+    // которую открыли раньше, появлялась поверх неё.
+    let mark = next_mark();
+    picture.set_widget_name(&mark);
+    let size = pictures::size(path);
+    if !size.is_some_and(pictures::is_heavy) {
         picture.set_file(Some(&gio::File::for_path(path)));
         return;
     }
-    // Имя виджета помечает, какой файл ждём: за это время могли открыть другой.
     picture.set_file(None::<&gio::File>);
-    let mark = path.to_string_lossy().to_string();
-    picture.set_widget_name(&mark);
     let picture = picture.clone();
     let path = path.to_path_buf();
     glib::spawn_future_local(async move {
         let file = path.clone();
-        let bytes = gio::spawn_blocking(move || light_png(&file))
+        let copy = gio::spawn_blocking(move || light_copy(&file))
             .await
             .ok()
             .flatten();
         if picture.widget_name() != mark {
             return;
         }
-        match bytes.and_then(|bytes| gdk::Texture::from_bytes(&bytes).ok()) {
+        match copy.and_then(|(bytes, _)| gdk::Texture::from_bytes(&bytes).ok()) {
             Some(texture) => picture.set_paintable(Some(&texture)),
+            // Слишком большую не показываем совсем: она заняла бы всю память.
+            None if size.is_some_and(pictures::is_too_big) => {}
             None => picture.set_file(Some(&gio::File::for_path(&path))),
         }
     });
@@ -222,7 +353,7 @@ pub(super) fn clear_file(picture: &gtk4::Picture) {
 }
 
 /// Ответ странице на запрос уменьшенной копии. Отдаются только картинки,
-/// которые удалось разжать, и только в виде PNG.
+/// которые удалось разжать, и только пересжатыми.
 pub(super) fn serve_light(request: &webkit6::URISchemeRequest) {
     let request = request.clone();
     let path = request
@@ -230,20 +361,17 @@ pub(super) fn serve_light(request: &webkit6::URISchemeRequest) {
         .and_then(|path| pictures::decode_path(&path))
         .map(PathBuf::from);
     glib::spawn_future_local(async move {
-        let bytes = match path {
-            Some(path) => gio::spawn_blocking(move || {
-                pictures::size(&path)?;
-                light_png(&path)
-            })
-            .await
-            .ok()
-            .flatten(),
+        let copy = match path {
+            Some(path) => gio::spawn_blocking(move || light_copy(&path))
+                .await
+                .ok()
+                .flatten(),
             None => None,
         };
-        match bytes {
-            Some(bytes) => {
+        match copy {
+            Some((bytes, kind)) => {
                 let stream = gio::MemoryInputStream::from_bytes(&bytes);
-                request.finish(&stream, bytes.len() as i64, Some("image/png"));
+                request.finish(&stream, bytes.len() as i64, Some(kind));
             }
             None => request.finish_error(&mut glib::Error::new(
                 gio::IOErrorEnum::NotFound,

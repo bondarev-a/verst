@@ -55,6 +55,17 @@ fn media_page(uri: &str, video: bool) -> String {
     )
 }
 
+/// Откуда перешли в «Просмотр». Если страницу не прокручивали, возврат в
+/// редактор оставляет курсор и экран как были.
+struct ModeFrom {
+    path: PathBuf,
+    /// Строка редактора на трети экрана.
+    line: u32,
+    /// Строка, которую страница сама называет стоящей на трети экрана.
+    /// None — страница ещё не прокручена к месту.
+    page: Option<u32>,
+}
+
 /// Содержимое бокового списка, по которому решается, перестраивать ли его.
 #[derive(PartialEq)]
 enum SideContent {
@@ -283,9 +294,11 @@ pub(super) struct State {
     preview_loading: bool,
     /// Номер загрузки: отложенная загрузка с прежним номером отменена.
     preview_load: u64,
+    /// Номер последней прокрутки страницы.
+    scroll_tick: u64,
     /// Строка, на которой переключение режима оставило предпросмотр. Если
     /// страницу не прокручивали, курсор в редакторе остаётся на месте.
-    mode_line: Option<u32>,
+    mode_from: Option<ModeFrom>,
     /// Поле, где был фокус до открытия меню: команды правки относятся к нему.
     last_focus: glib::WeakRef<gtk4::Widget>,
     side_tick: u64,
@@ -695,6 +708,8 @@ impl Ctx {
         let preview = offline_web_view();
         if let Some(context) = preview.web_context() {
             context.register_uri_scheme(LIGHT_SCHEME, pictures::serve_light);
+            // Кэш страниц «назад/вперёд» приложению не нужен и держит память.
+            context.set_cache_model(webkit6::CacheModel::DocumentViewer);
         }
         let settings = webkit6::Settings::new();
         settings.set_enable_javascript(false);
@@ -1210,7 +1225,8 @@ impl Ctx {
                 preview_page: None,
                 preview_loading: false,
                 preview_load: 0,
-                mode_line: None,
+                scroll_tick: 0,
+                mode_from: None,
                 last_focus: glib::WeakRef::new(),
                 side_tick: 0,
                 links_gen: 0,
@@ -1957,13 +1973,48 @@ impl Ctx {
             }
         });
         let ctx = self.clone();
+        let crashed = Cell::new(None::<std::time::Instant>);
         self.widgets
             .preview
             .connect_web_process_terminated(move |_, _| {
-                let mut state = ctx.state.borrow_mut();
-                state.preview_page = None;
-                state.preview_loading = false;
+                {
+                    let mut state = ctx.state.borrow_mut();
+                    state.preview_page = None;
+                    state.preview_loading = false;
+                }
+                // Страница осталась пустой: показать заново. Если она роняет
+                // процесс раз за разом, остановиться.
+                let recent = crashed.replace(Some(std::time::Instant::now()));
+                if recent.is_some_and(|at| at.elapsed() < Duration::from_secs(20)) {
+                    ctx.set_status("Предпросмотр этого файла не открывается");
+                    return;
+                }
+                let ctx = ctx.clone();
+                glib::idle_add_local_once(move || ctx.refresh_preview_now());
             });
+        // «Обновить», «Назад» и «Вперёд» самого WebKit уводили со страницы
+        // заметки, и приложение об этом не знало.
+        self.widgets.preview.connect_context_menu(|_, menu, _| {
+            use webkit6::ContextMenuAction as Item;
+            for item in menu.items() {
+                if matches!(
+                    item.stock_action(),
+                    Item::GoBack
+                        | Item::GoForward
+                        | Item::Stop
+                        | Item::Reload
+                        | Item::OpenLink
+                        | Item::OpenLinkInNewWindow
+                        | Item::DownloadLinkToDisk
+                        | Item::OpenImageInNewWindow
+                        | Item::DownloadImageToDisk
+                        | Item::OpenFrameInNewWindow
+                ) {
+                    menu.remove(&item);
+                }
+            }
+            menu.n_items() == 0
+        });
         let ctx = self.clone();
         self.widgets
             .preview
@@ -2858,30 +2909,45 @@ impl Ctx {
     }
 
     fn finish_view_mode(&self, next: ViewMode, anchor: Option<u32>) {
+        // Страница называет строку начала абзаца или блока кода, а не ту, что
+        // была в редакторе. Сравнивать их нельзя: курсор сдвигался и без
+        // прокрутки. Поэтому страница сравнивается сама с собой.
+        let path = self.focused_path();
+        let from = self.state.borrow_mut().mode_from.take();
+        let still = from
+            .filter(|from| next == ViewMode::Edit && Some(&from.path) == path.as_ref())
+            .filter(|from| from.page.is_none() || from.page == anchor)
+            .map(|from| from.line);
         self.state.borrow_mut().view_mode = next;
         self.state.borrow_mut().pending_view_line = if next == ViewMode::Preview {
             None
         } else {
-            anchor
+            still.or(anchor)
         };
         self.remember_focused_mode();
         if next == ViewMode::Preview {
             // Прокрутит load_preview_page, когда в окне будет нужная страница.
             // Прокрутка сразу попадала в прежнюю страницу, и новая
             // открывалась с начала.
+            let path = self.focused_path();
             let mut state = self.state.borrow_mut();
             state.preview_jump = anchor;
-            state.mode_line = anchor;
+            state.mode_from = path.zip(anchor).map(|(path, line)| ModeFrom {
+                path,
+                line,
+                page: None,
+            });
         }
         self.apply_view_mode();
         if next == ViewMode::Edit && self.focused_path().is_some_and(|path| is_markdown(&path)) {
             self.refresh_render_now();
-            if let Some(line) = anchor {
+            if let Some(line) = still {
+                self.place_anchor(line);
+            } else if let Some(line) = anchor {
                 // Страницу прокрутили: курсор переходит туда же, иначе первая
                 // набранная буква вернула бы окно к старому месту.
-                if self.state.borrow().mode_line != Some(line) {
-                    self.place_cursor(self.focused_index(), line, 0, false);
-                }
+                let beside = self.line_beside_table(line);
+                self.place_cursor(self.focused_index(), beside, 0, false);
                 self.place_anchor(line);
             }
         }
@@ -2967,6 +3033,7 @@ impl Ctx {
         if !self.preview_page_shown() {
             return;
         }
+        self.state.borrow_mut().mode_from = None;
         let shown = {
             let state = self.state.borrow();
             !state.preview_loading
@@ -2981,7 +3048,35 @@ impl Ctx {
         }
     }
 
+    /// Страница встала на место после смены режима: запомнить, какую строку
+    /// она сама считает стоящей на трети экрана.
+    fn note_mode_place(&self) {
+        let waiting = self
+            .state
+            .borrow()
+            .mode_from
+            .as_ref()
+            .is_some_and(|from| from.page.is_none());
+        if !waiting {
+            return;
+        }
+        let ctx = self.clone();
+        self.read_preview_anchor(move |line| {
+            if let Some(from) = ctx.state.borrow_mut().mode_from.as_mut() {
+                from.page = line;
+            }
+        });
+    }
+
     fn scroll_preview_to_line(&self, line: u32, attempt: u8) {
+        // Новая прокрутка отменяет повторы прежней.
+        let tick = {
+            let mut state = self.state.borrow_mut();
+            if attempt == 0 {
+                state.scroll_tick = state.scroll_tick.wrapping_add(1);
+            }
+            state.scroll_tick
+        };
         let ctx = self.clone();
         let file = self.focused_path();
         let script = format!(
@@ -3002,18 +3097,17 @@ impl Ctx {
   var y = pick.getBoundingClientRect().top + scroller.scrollTop;
   var dest = Math.max(0, Math.round(y - mark));
   scroller.scrollTop = dest;
-  var landed = pick.getBoundingClientRect().top;
-  if (Math.abs(landed - mark) > 6 && Math.abs(scroller.scrollTop - dest) < 2) return 0;
   return 1;
 }})()"#
         );
         self.eval_preview(&script, move |value| {
             let placed = value.map(|value| value.to_int32() == 1).unwrap_or(false);
             if placed || attempt >= 60 {
+                ctx.note_mode_place();
                 return;
             }
             glib::timeout_add_local_once(Duration::from_millis(50), move || {
-                if ctx.focused_path() == file {
+                if ctx.focused_path() == file && ctx.state.borrow().scroll_tick == tick {
                     ctx.scroll_preview_to_line(line, attempt + 1);
                 }
             });

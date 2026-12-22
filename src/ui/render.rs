@@ -51,6 +51,7 @@ const TAG_MONO: &str = "tw-mono";
 pub(super) struct RenderState {
     pub writing: bool,
     tick: u64,
+    image_tick: u64,
     tables: Vec<LiveTable>,
     images: Vec<LiveImage>,
     /// Разбор текущего текста. Курсор его не пересчитывает.
@@ -100,6 +101,7 @@ struct LiveTable {
 struct LiveImage {
     path: PathBuf,
     anchor: gtk4::TextChildAnchor,
+    file: Option<PathBuf>,
     widgets: [Option<gtk4::Widget>; 2],
 }
 
@@ -319,6 +321,23 @@ impl Ctx {
             .flat_map(|image| image.widgets.iter().flatten())
             .map(|widget| format!("{}×{}", widget.width(), widget.height()))
             .collect()
+    }
+
+    /// Для замеров: сколько картинок редактора уже показано и сколько всего.
+    pub(super) fn live_images_shown(&self) -> (usize, usize) {
+        let state = self.state.borrow();
+        let all: Vec<_> = state
+            .render
+            .images
+            .iter()
+            .filter_map(|image| image.widgets[0].as_ref())
+            .collect();
+        let shown = all
+            .iter()
+            .filter_map(|widget| widget.first_child()?.downcast::<gtk4::Picture>().ok())
+            .filter(|picture| picture.paintable().is_some())
+            .count();
+        (shown, all.len())
     }
 
     /// Для замеров: сколько сеток таблиц в первой панели.
@@ -715,6 +734,53 @@ impl Ctx {
                 };
                 size_table_grid(grid, &self.widgets.views[pane]);
             }
+        }
+        self.schedule_image_sizes();
+    }
+
+    /// Ширина поля изменилась: картинки подгоняются, когда она устоится.
+    fn schedule_image_sizes(&self) {
+        if self.state.borrow().render.images.is_empty() {
+            return;
+        }
+        let tick = {
+            let mut state = self.state.borrow_mut();
+            state.render.image_tick = state.render.image_tick.wrapping_add(1);
+            state.render.image_tick
+        };
+        let ctx = self.clone();
+        glib::timeout_add_local_once(std::time::Duration::from_millis(200), move || {
+            if ctx.state.borrow().render.image_tick != tick {
+                return;
+            }
+            let images = ctx.state.borrow().render.images.clone();
+            for image in images {
+                for (pane, widget) in image.widgets.iter().enumerate() {
+                    let view = &ctx.widgets.views[pane];
+                    let host = widget.as_ref().and_then(|w| w.downcast_ref::<gtk4::Box>());
+                    if let (Some(host), true) = (host, view.width() > 0) {
+                        let scale = view.scale_factor().max(1) as u32;
+                        pictures::fill_thumb(host, image.file.as_deref(), image_room(view), scale);
+                    }
+                }
+            }
+        });
+    }
+
+    /// Ближайшая к `line` строка вне таблиц. Курсор, поставленный в таблицу
+    /// программой, открывал бы её первую ячейку.
+    pub(super) fn line_beside_table(&self, line: u32) -> u32 {
+        let state = self.state.borrow();
+        let line = line as i32;
+        let hit = state
+            .render
+            .tables
+            .iter()
+            .find(|table| line >= table.start_line && line < table.end_line);
+        match hit {
+            Some(table) if table.start_line > 0 => table.start_line as u32 - 1,
+            Some(table) => table.end_line as u32,
+            None => line as u32,
         }
     }
 
@@ -2444,8 +2510,7 @@ impl Ctx {
         for (pane, slot) in widgets.iter_mut().enumerate() {
             if self.pane_shows(pane, buffer) {
                 let view = &self.widgets.views[pane];
-                // Поля, номера строк и полоса прокрутки — не под картинку.
-                let room = (view.width() - 90).clamp(160, 900) as u32;
+                let room = image_room(view);
                 let scale = view.scale_factor().max(1) as u32;
                 let widget = pictures::thumb_widget(file.as_deref(), room, scale);
                 view.add_child_at_anchor(&widget, &anchor);
@@ -2455,6 +2520,7 @@ impl Ctx {
         Some(LiveImage {
             path: path.to_path_buf(),
             anchor,
+            file,
             widgets,
         })
     }
@@ -2485,6 +2551,16 @@ impl Ctx {
         buffer.place_cursor(&iter);
         self.focused_view().grab_focus();
     }
+}
+
+/// Ширина под картинку: без полей, номеров строк и полосы прокрутки.
+/// Сразу после запуска поле ещё не разложено, и ширины у него нет.
+fn image_room(view: &sourceview5::View) -> u32 {
+    let width = match view.width() {
+        0 => 900,
+        width => width - 90,
+    };
+    width.clamp(160, 900) as u32
 }
 
 enum Placement {
