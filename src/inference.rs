@@ -13,7 +13,7 @@ use crate::session;
 pub const KEY_ENV: &str = "LLM_API_KEY";
 pub const SELECTION_LIMIT: usize = 12_000;
 const ERROR_CHARS: usize = 600;
-const ANTHROPIC_MAX_TOKENS: u32 = 8192;
+const ANTHROPIC_MAX_TOKENS: u32 = 16_000;
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -288,6 +288,7 @@ fn transport_is_safe(base: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
+/// `temperature` не задаётся: новые модели отвергают запрос с ней.
 pub fn request_body(
     provider: Provider,
     model: &str,
@@ -299,16 +300,14 @@ pub fn request_body(
             "model": model,
             "max_tokens": ANTHROPIC_MAX_TOKENS,
             "system": system,
-            "messages": [{"role": "user", "content": user}],
-            "temperature": 0.2
+            "messages": [{"role": "user", "content": user}]
         }),
         _ => serde_json::json!({
             "model": model,
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user}
-            ],
-            "temperature": 0.2
+            ]
         }),
     }
 }
@@ -357,21 +356,48 @@ pub fn prepare(access: &Access, selection: &str, question: &str) -> Result<Prepa
     })
 }
 
-pub fn parse_reply(provider: Provider, body: &str) -> Result<String, String> {
-    let value: serde_json::Value =
-        serde_json::from_str(body).map_err(|_| "Ответ инференса не разобран".to_string())?;
-    let text = match provider {
-        Provider::Anthropic => anthropic_text(&value),
-        _ => openai_text(&value),
-    };
-    Ok(text)
+/// Ответ модели. `cut` — текст оборван по лимиту длины и не полон.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reply {
+    pub text: String,
+    pub cut: bool,
 }
 
-pub fn complete(prepared: &Prepared) -> Result<String, String> {
+pub fn parse_reply(provider: Provider, body: &str) -> Result<Reply, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(body).map_err(|_| "Ответ инференса не разобран".to_string())?;
+    let (text, reason) = match provider {
+        Provider::Anthropic => (anthropic_text(&value), &value["stop_reason"]),
+        _ => (openai_text(&value), &value["choices"][0]["finish_reason"]),
+    };
+    let reason = reason.as_str().unwrap_or_default();
+    // Отказ с `finish_reason: "stop"` приходит отдельным полем `refusal`.
+    let refusal = value["choices"][0]["message"]["refusal"]
+        .as_str()
+        .filter(|refusal| !refusal.trim().is_empty() && text.trim().is_empty());
+    if let Some(refusal) = refusal {
+        return Err(format!("Модель отказалась отвечать: {}", refusal.trim()));
+    }
+    match reason {
+        "refusal" => return Err("Модель отказалась отвечать на этот запрос".to_string()),
+        "content_filter" => {
+            return Err("Ответ остановлен фильтром содержимого у провайдера".to_string())
+        }
+        _ => {}
+    }
+    let cut = matches!(
+        reason,
+        "max_tokens" | "length" | "model_context_window_exceeded"
+    );
+    Ok(Reply { text, cut })
+}
+
+pub fn complete(prepared: &Prepared) -> Result<Reply, String> {
     let agent = ureq::AgentBuilder::new()
         .redirects(0)
         .timeout_connect(Duration::from_secs(15))
-        .timeout_read(Duration::from_secs(120))
+        // Ответ приходит целиком: 16 000 токенов могут писаться несколько минут.
+        .timeout_read(Duration::from_secs(300))
         .timeout_write(Duration::from_secs(30))
         .build();
     let request = agent.post(&prepared.url);
@@ -387,13 +413,13 @@ pub fn complete(prepared: &Prepared) -> Result<String, String> {
             let body = response
                 .into_string()
                 .map_err(|err| scrub(&err.to_string(), &prepared.api_key))?;
-            let text = parse_reply(prepared.provider, &body)
+            let reply = parse_reply(prepared.provider, &body)
                 .map_err(|err| scrub(&err, &prepared.api_key))?;
-            let text = text.trim().to_string();
-            if text.is_empty() {
-                Err("В ответе нет текста".to_string())
-            } else {
-                Ok(text)
+            let text = reply.text.trim().to_string();
+            match (text.is_empty(), reply.cut) {
+                (true, true) => Err("Лимит ответа исчерпан раньше, чем появился текст".to_string()),
+                (true, false) => Err("В ответе нет текста".to_string()),
+                (false, cut) => Ok(Reply { text, cut }),
             }
         }
         Err(ureq::Error::Status(code, response)) => {
@@ -668,18 +694,58 @@ mod tests {
     fn replies_parse_both_providers() {
         let openai = r#"{"choices":[{"message":{"content":"короче"}}]}"#;
         assert_eq!(
-            parse_reply(Provider::OpenaiCompatible, openai).unwrap(),
+            parse_reply(Provider::OpenaiCompatible, openai)
+                .unwrap()
+                .text,
             "короче"
         );
         let parts = r#"{"choices":[{"message":{"content":[{"type":"text","text":"а"},{"type":"text","text":"б"}]}}]}"#;
         assert_eq!(
-            parse_reply(Provider::OpenaiCompatible, parts).unwrap(),
+            parse_reply(Provider::OpenaiCompatible, parts).unwrap().text,
             "аб"
         );
         let anthropic =
             r#"{"content":[{"type":"thinking","thinking":"нет"},{"type":"text","text":"да"}]}"#;
-        assert_eq!(parse_reply(Provider::Anthropic, anthropic).unwrap(), "да");
+        let reply = parse_reply(Provider::Anthropic, anthropic).unwrap();
+        assert_eq!((reply.text.as_str(), reply.cut), ("да", false));
         assert!(parse_reply(Provider::OpenaiCompatible, "не json").is_err());
+    }
+
+    #[test]
+    fn cut_replies_and_refusals_are_told_apart() {
+        let anthropic = |reason: &str| {
+            let body = format!(
+                r#"{{"stop_reason":"{reason}","content":[{{"type":"text","text":"нача"}}]}}"#
+            );
+            parse_reply(Provider::Anthropic, &body)
+        };
+        let openai = |reason: &str| {
+            let body = format!(
+                r#"{{"choices":[{{"finish_reason":"{reason}","message":{{"content":"нача"}}}}]}}"#
+            );
+            parse_reply(Provider::OpenaiCompatible, &body)
+        };
+        assert!(!anthropic("end_turn").unwrap().cut);
+        assert!(anthropic("max_tokens").unwrap().cut);
+        assert_eq!(anthropic("max_tokens").unwrap().text, "нача");
+        assert!(anthropic("refusal").unwrap_err().contains("отказалась"));
+        assert!(!openai("stop").unwrap().cut);
+        assert!(openai("length").unwrap().cut);
+        assert!(openai("content_filter").unwrap_err().contains("фильтр"));
+        let refused = r#"{"choices":[{"finish_reason":"stop","message":{"content":null,"refusal":"Не могу"}}]}"#;
+        assert!(parse_reply(Provider::OpenaiCompatible, refused)
+            .unwrap_err()
+            .contains("Не могу"));
+    }
+
+    #[test]
+    fn request_has_no_temperature() {
+        for provider in [Provider::Anthropic, Provider::OpenaiCompatible] {
+            let body = request_body(provider, "m", "s", "u");
+            assert!(body.get("temperature").is_none());
+        }
+        let body = request_body(Provider::Anthropic, "m", "s", "u");
+        assert_eq!(body["max_tokens"], 16_000);
     }
 
     #[test]

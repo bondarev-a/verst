@@ -1,4 +1,8 @@
+use std::ops::Range;
+
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+
+use crate::markdown;
 
 /// Выравнивание колонки из строки `| --- | :---: | ---: |`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,92 +54,190 @@ impl MdTable {
 
 /// Разбор таблиц по исходному тексту (без переписывания вики-ссылок).
 pub fn parse_tables(source: &str) -> Vec<MdTable> {
+    let (body, base) = body_of(source);
+    let mut tables: Vec<MdTable> = parse_grids(body)
+        .into_iter()
+        .map(|grid| grid.table)
+        .collect();
+    if base > 0 {
+        for table in &mut tables {
+            table.start += base;
+            table.end += base;
+            table.align_start += base;
+            table.align_end += base;
+            let rows = table.rows.iter_mut().flatten();
+            for cell in table.header.iter_mut().chain(rows) {
+                cell.start += base;
+                cell.end += base;
+            }
+        }
+    }
+    tables
+}
+
+/// Текст без метки порядка байтов и шапки YAML и его смещение в файле.
+fn body_of(source: &str) -> (&str, usize) {
+    let (_, body) = markdown::split_frontmatter(source);
+    (body, source.len() - body.len())
+}
+
+/// Таблица вместе с её строками в тексте. `lines[0]` — заголовок,
+/// `lines[1]` — выравнивание, дальше строки данных.
+struct Grid {
+    table: MdTable,
+    lines: Vec<Line>,
+}
+
+/// Строка таблицы: `bol` — начало строки файла, `start` — после префикса
+/// (`> `, отступ списка), `text_end` — без пробелов в конце, `eol..end` —
+/// перевод строки.
+struct Line {
+    bol: usize,
+    start: usize,
+    text_end: usize,
+    eol: usize,
+    end: usize,
+    /// Строка начинается с `|`.
+    lead: bool,
+    /// Строка кончается на `|`.
+    trail: bool,
+    /// Есть хоть одна `|`. Абзац сразу под таблицей по GFM тоже строка
+    /// таблицы, но `|` в нём нет.
+    piped: bool,
+    cells: Vec<TableCell>,
+}
+
+/// Границы таблицы и число колонок даёт pulldown-cmark, ячейки режутся
+/// здесь: нужны их точные места в файле и ячейки сверх числа колонок.
+fn parse_grids(source: &str) -> Vec<Grid> {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);
-    let parser = Parser::new_ext(source, options).into_offset_iter();
-
-    let mut tables = Vec::new();
-    let mut current: Option<Building> = None;
-
-    for (event, range) in parser {
+    let mut grids = Vec::new();
+    let mut quotes = 0usize;
+    for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
         match event {
+            Event::Start(Tag::BlockQuote(_)) => quotes += 1,
+            Event::End(TagEnd::BlockQuote(_)) => quotes -= 1,
             Event::Start(Tag::Table(alignments)) => {
-                current = Some(Building {
-                    start: range.start,
-                    end: range.end,
-                    alignments: alignments.iter().copied().map(map_align).collect(),
-                    header: Vec::new(),
-                    rows: Vec::new(),
-                    in_head: false,
-                    cell_start: None,
-                    cell_end: None,
-                    row_cells: Vec::new(),
-                    head_end: None,
-                    first_body_start: None,
-                });
-            }
-            Event::Start(Tag::TableHead) => {
-                if let Some(build) = current.as_mut() {
-                    build.in_head = true;
-                    build.row_cells.clear();
-                }
-            }
-            Event::End(TagEnd::TableHead) => {
-                if let Some(build) = current.as_mut() {
-                    build.in_head = false;
-                    build.header = std::mem::take(&mut build.row_cells);
-                    build.head_end = Some(range.end);
-                }
-            }
-            Event::Start(Tag::TableRow) => {
-                if let Some(build) = current.as_mut() {
-                    build.row_cells.clear();
-                    if build.first_body_start.is_none() {
-                        build.first_body_start = Some(range.start);
-                    }
-                }
-            }
-            Event::End(TagEnd::TableRow) => {
-                if let Some(build) = current.as_mut() {
-                    if !build.in_head {
-                        let cells = std::mem::take(&mut build.row_cells);
-                        build.rows.push(cells);
-                    }
-                }
-            }
-            Event::Start(Tag::TableCell) => {
-                if let Some(build) = current.as_mut() {
-                    build.cell_start = Some(range.start);
-                    build.cell_end = Some(range.end);
-                }
-            }
-            Event::End(TagEnd::TableCell) => {
-                if let Some(build) = current.as_mut() {
-                    let start = build.cell_start.take().unwrap_or(range.start);
-                    let end = build
-                        .cell_end
-                        .take()
-                        .unwrap_or(range.end)
-                        .max(range.end)
-                        .min(source.len())
-                        .max(start);
-                    let text = source[start..end].to_string();
-                    build.row_cells.push(TableCell { start, end, text });
-                }
-            }
-            Event::End(TagEnd::Table) => {
-                if let Some(mut build) = current.take() {
-                    build.end = range.end;
-                    if let Some(mut table) = build.finish(source) {
-                        refine_from_pipes(source, &mut table);
-                        tables.push(table);
-                    }
-                }
+                let alignments = alignments.iter().copied().map(map_align).collect();
+                grids.extend(read_grid(source, range, quotes, alignments));
             }
             _ => {}
         }
     }
-    tables
+    grids
+}
+
+fn read_grid(
+    source: &str,
+    range: Range<usize>,
+    quotes: usize,
+    mut alignments: Vec<ColAlign>,
+) -> Option<Grid> {
+    let end = range.end.min(source.len());
+    let mut lines = vec![read_line(
+        source,
+        line_begin(source, range.start),
+        range.start,
+    )];
+    while let Some(last) = lines.last().filter(|line| line.end < end) {
+        let bol = last.end;
+        lines.push(read_line(source, bol, skip_quotes(source, bol, quotes)));
+    }
+    // Вторая строка всегда выравнивание: без неё это не таблица.
+    let (header, align) = (lines.first()?, lines.get(1)?);
+    let cols = header.cells.len();
+    if cols == 0 {
+        return None;
+    }
+    if alignments.len() < cols {
+        alignments.resize(cols, ColAlign::None);
+    }
+    let table = MdTable {
+        start: range.start,
+        end,
+        align_start: align.bol,
+        align_end: align.end,
+        alignments,
+        header: header.cells.clone(),
+        rows: lines[2..].iter().map(|line| line.cells.clone()).collect(),
+    };
+    Some(Grid { table, lines })
+}
+
+fn line_begin(source: &str, at: usize) -> usize {
+    source[..at]
+        .rfind(['\n', '\r'])
+        .map_or(0, |index| index + 1)
+}
+
+/// Место после `>` всех цитат, в которых лежит таблица.
+fn skip_quotes(source: &str, bol: usize, quotes: usize) -> usize {
+    let bytes = source.as_bytes();
+    let mut at = bol;
+    for _ in 0..quotes {
+        let mark = skip_blanks(bytes, at);
+        if bytes.get(mark) != Some(&b'>') {
+            break;
+        }
+        at = mark + 1;
+    }
+    at
+}
+
+fn skip_blanks(bytes: &[u8], mut at: usize) -> usize {
+    while matches!(bytes.get(at), Some(b' ' | b'\t')) {
+        at += 1;
+    }
+    at
+}
+
+/// Ячейки строки таблицы по `|`. Экранированная `\|` ячейку не делит
+/// (так в Obsidian пишут `[[заметка\|подпись]]`). Крайние `|` необязательны.
+fn read_line(source: &str, bol: usize, from: usize) -> Line {
+    let bytes = source.as_bytes();
+    let eol = source[from..]
+        .find(['\n', '\r'])
+        .map_or(source.len(), |index| from + index);
+    let end = match &bytes[eol..] {
+        [b'\r', b'\n', ..] => eol + 2,
+        [] => eol,
+        _ => eol + 1,
+    };
+    let start = skip_blanks(bytes, from).min(eol);
+    let text_end = start + source[start..eol].trim_end_matches([' ', '\t']).len();
+    let lead = bytes[start..text_end].first() == Some(&b'|');
+    let mut piped = lead;
+    let mut cells = Vec::new();
+    let mut cell_at = start + usize::from(lead);
+    let cell = |start: usize, end: usize| TableCell {
+        start,
+        end,
+        text: source[start..end].to_string(),
+    };
+    for at in cell_at..text_end {
+        // Как в GFM: `|` экранирует черта прямо перед ней, даже в `\\|`.
+        if bytes[at] == b'|' && !(at > start && bytes[at - 1] == b'\\') {
+            cells.push(cell(cell_at, at));
+            cell_at = at + 1;
+            piped = true;
+        }
+    }
+    let trail = piped && cell_at == text_end;
+    if cell_at < text_end {
+        cells.push(cell(cell_at, text_end));
+    }
+    Line {
+        bol,
+        start,
+        text_end,
+        eol,
+        end,
+        lead,
+        trail,
+        piped,
+        cells,
+    }
 }
 
 /// Заменить текст ячейки (`row` 0 — заголовок). Один кусок в файле.
@@ -155,24 +257,80 @@ pub fn replace_cell(
     Some(out)
 }
 
+/// Записать значение ячейки (`row` 0 — заголовок). Отступы вокруг текста
+/// остаются прежними, `|` экранируется, короткая строка дополняется.
+/// `None` — таблицы или ячейки нет либо значение то же самое.
+pub fn set_cell(source: &str, table: usize, row: usize, col: usize, value: &str) -> Option<String> {
+    let value = value.replace("\r\n", " ").replace(['\n', '\r'], " ");
+    let value = escape_cell_pipes(value.trim());
+    edit_table(source, table, |_, grid, edits| {
+        let line = &grid.lines[if row == 0 { 0 } else { row.checked_add(1)? }..];
+        let line = line.first()?;
+        let Some(cell) = line.cells.get(col) else {
+            if value.is_empty() || col >= grid.table.column_count() {
+                return None;
+            }
+            let mut tail = String::from(if line.trail { "" } else { " |" });
+            tail.push_str(&"  |".repeat(col - line.cells.len()));
+            tail.push_str(&format!(" {value} |"));
+            edits.push((line.text_end..line.text_end, tail));
+            return Some(());
+        };
+        let old = cell.text.trim();
+        if old == value {
+            return None;
+        }
+        let (mut before, mut after) = if old.is_empty() {
+            // Ширина пустой ячейки сохраняется: столбцы остаются ровными.
+            let spare = cell.text.chars().count().saturating_sub(1);
+            let spare = spare.saturating_sub(value.chars().count()).max(1);
+            (" ".to_string(), " ".repeat(spare))
+        } else {
+            let left = cell.text.len() - cell.text.trim_start().len();
+            let right = cell.text.trim_end().len();
+            (
+                cell.text[..left].to_string(),
+                cell.text[right..].to_string(),
+            )
+        };
+        // Без крайних `|` пустая ячейка пропала бы, а `# ` или `- ` в начале
+        // строки оборвали бы таблицу.
+        if col == 0 && !line.lead && !starts_line_safely(&value) {
+            before = "| ".to_string();
+        }
+        if col + 1 == line.cells.len() && !line.trail {
+            if value.is_empty() {
+                after = " |".to_string();
+            }
+        } else if after.is_empty() && value.ends_with('\\') {
+            after.push(' ');
+        }
+        edits.push((cell.start..cell.end, format!("{before}{value}{after}")));
+        Some(())
+    })
+}
+
 /// Добавить пустую строку данных в конец таблицы.
 pub fn add_row(source: &str, table: usize) -> Option<String> {
-    let count = parse_tables(source).get(table)?.rows.len();
-    insert_row_at(source, table, count)
+    insert_row_at(source, table, usize::MAX)
 }
 
 /// `at` — индекс среди строк данных (0 сразу под заголовком).
 pub fn insert_row_at(source: &str, table: usize, at: usize) -> Option<String> {
-    splice_table(source, table, |item| {
-        let cols = item.column_count();
-        let mut rows = row_strings(item);
-        let at = at.min(rows.len());
-        rows.insert(at, vec!["  ".to_string(); cols]);
-        Some(format_md_table(
-            &header_strings(item),
-            &item.alignments,
-            &rows,
-        ))
+    edit_table(source, table, |text, grid, edits| {
+        let (header, align) = (&grid.lines[0], &grid.lines[1]);
+        let eol = &text[header.eol..header.end];
+        // Префикс берётся у строки выравнивания: в строке заголовка может
+        // стоять маркер пункта списка.
+        let prefix = &text[align.bol..align.start];
+        let row = format!("{prefix}|{}", "  |".repeat(grid.table.column_count()));
+        let last = grid.lines.last()?;
+        edits.push(match grid.lines[2..].get(at) {
+            Some(line) => (line.bol..line.bol, row + eol),
+            None if last.end > last.eol => (last.end..last.end, row + eol),
+            None => (last.eol..last.eol, format!("{eol}{row}")),
+        });
+        Some(())
     })
 }
 
@@ -181,99 +339,122 @@ pub fn delete_row_at(source: &str, table: usize, row: usize) -> Option<String> {
     if row == 0 {
         return None;
     }
-    splice_table(source, table, |item| {
-        let mut rows = row_strings(item);
-        let index = row - 1;
-        if index >= rows.len() {
-            return None;
-        }
-        rows.remove(index);
-        Some(format_md_table(
-            &header_strings(item),
-            &item.alignments,
-            &rows,
-        ))
+    edit_table(source, table, |_, grid, edits| {
+        let index = row.checked_add(1)?;
+        let line = grid.lines.get(index)?;
+        let gone = if line.end > line.eol {
+            line.bol..line.end
+        } else {
+            // Последняя строка файла без перевода строки: он не появляется.
+            grid.lines[index - 1].eol..line.eol
+        };
+        edits.push((gone, String::new()));
+        Some(())
     })
 }
 
 /// Добавить колонку во все строки, включая строку выравнивания.
 pub fn add_column(source: &str, table: usize) -> Option<String> {
-    let cols = parse_tables(source).get(table)?.column_count();
-    insert_column_at(source, table, cols)
+    insert_column_at(source, table, usize::MAX)
 }
 
 /// Вставить пустую колонку в позиции `col` (текущая уезжает вправо).
+/// Строка без `|` (абзац под таблицей) не меняется.
 pub fn insert_column_at(source: &str, table: usize, col: usize) -> Option<String> {
-    splice_table(source, table, |item| {
-        let mut header = header_strings(item);
-        let mut rows = row_strings(item);
-        let mut alignments = item.alignments.clone();
-        let at = col.min(header.len());
-        header.insert(at, "  ".to_string());
-        alignments.insert(at, ColAlign::None);
-        for row in &mut rows {
-            let at = at.min(row.len());
-            row.insert(at, "  ".to_string());
-        }
-        Some(format_md_table(&header, &alignments, &rows))
-    })
-}
-
-pub fn delete_column_at(source: &str, table: usize, col: usize) -> Option<String> {
-    splice_table(source, table, |item| {
-        if item.column_count() <= 1 || col >= item.column_count() {
-            return None;
-        }
-        let mut header = header_strings(item);
-        let mut rows = row_strings(item);
-        let mut alignments = item.alignments.clone();
-        header.remove(col);
-        if col < alignments.len() {
-            alignments.remove(col);
-        }
-        for row in &mut rows {
-            if col < row.len() {
-                row.remove(col);
+    edit_table(source, table, |_, grid, edits| {
+        let cols = grid.table.column_count();
+        let col = col.min(cols);
+        for (index, line) in grid.lines.iter().enumerate() {
+            if !line.piped {
+                continue;
+            }
+            let fill = if index == 1 { " --- |" } else { "  |" };
+            match line.cells.get(col) {
+                Some(_) if col == 0 && !line.lead => {
+                    edits.push((line.start..line.start, format!("|{fill}")));
+                }
+                Some(cell) => edits.push((cell.start..cell.start, fill.to_string())),
+                None if line.cells.len() == cols => {
+                    let bar = if line.trail { "" } else { " |" };
+                    edits.push((line.text_end..line.text_end, format!("{bar}{fill}")));
+                }
+                // Короткая строка: ячеек справа в ней и так нет.
+                None => {}
             }
         }
-        Some(format_md_table(&header, &alignments, &rows))
+        Some(())
     })
 }
 
-fn splice_table(
+/// Удалить колонку. Строка без `|` (абзац под таблицей) не меняется.
+pub fn delete_column_at(source: &str, table: usize, col: usize) -> Option<String> {
+    edit_table(source, table, |text, grid, edits| {
+        if grid.table.column_count() <= 1 || col >= grid.table.column_count() {
+            return None;
+        }
+        for line in grid.lines.iter().filter(|line| line.piped) {
+            let Some(cell) = line.cells.get(col) else {
+                continue;
+            };
+            let whole = line.start..line.text_end;
+            let rest = line.cells.len() - 1;
+            if rest == 0 {
+                edits.push((whole, "|  |".to_string()));
+            } else if rest == 1 && !(line.lead && line.trail) {
+                // Одна колонка без крайних `|` перестала бы быть таблицей.
+                let kept = line.cells[1 - col].text.trim();
+                edits.push((whole, format!("| {kept} |")));
+            } else if col == 0 && !line.lead {
+                let next = &line.cells[1];
+                let text = next.text.trim_start();
+                edits.push(if text.is_empty() {
+                    (line.start..next.start, "|".to_string())
+                } else {
+                    let bar = if starts_line_safely(text) { "" } else { "| " };
+                    (line.start..next.end - text.len(), bar.to_string())
+                });
+            } else if col == rest && !line.trail {
+                let from = line.start + text[line.start..cell.start - 1].trim_end().len();
+                edits.push((from..cell.end, String::new()));
+            } else {
+                edits.push((cell.start - 1..cell.end, String::new()));
+            }
+        }
+        Some(())
+    })
+}
+
+type Edits = Vec<(Range<usize>, String)>;
+
+/// Применить правки к одной таблице. Всё, что в них не входит, остаётся
+/// байт в байт: отступы, выравнивание столбцов, переводы строк.
+fn edit_table(
     source: &str,
     table: usize,
-    edit: impl FnOnce(&MdTable) -> Option<String>,
+    plan: impl FnOnce(&str, &Grid, &mut Edits) -> Option<()>,
 ) -> Option<String> {
-    let tables = parse_tables(source);
-    let item = tables.get(table)?;
-    let rebuilt = edit(item)?;
-    let mut out = String::with_capacity(source.len() + rebuilt.len());
-    out.push_str(&source[..item.start]);
-    out.push_str(&rebuilt);
-    out.push_str(&source[item.end..]);
+    let (body, base) = body_of(source);
+    let grids = parse_grids(body);
+    let mut edits = Edits::new();
+    plan(body, grids.get(table)?, &mut edits)?;
+    let extra: usize = edits.iter().map(|(_, text)| text.len()).sum();
+    let mut out = String::with_capacity(source.len() + extra);
+    out.push_str(&source[..base]);
+    let mut at = 0;
+    for (range, text) in edits {
+        out.push_str(&body[at..range.start]);
+        out.push_str(&text);
+        at = range.end;
+    }
+    out.push_str(&body[at..]);
     Some(out)
 }
 
-fn header_strings(table: &MdTable) -> Vec<String> {
-    table.header.iter().map(|cell| cell.text.clone()).collect()
-}
-
-fn row_strings(table: &MdTable) -> Vec<Vec<String>> {
-    table
-        .rows
-        .iter()
-        .map(|row| row.iter().map(|cell| cell.text.clone()).collect())
-        .collect()
-}
-
-/// Дополнить строку до числа колонок. Лишние ячейки (их GFM не показывает)
-/// не обрезаем: перестройка таблицы не должна удалять текст из файла.
-fn pad_row(mut row: Vec<String>, cols: usize) -> Vec<String> {
-    while row.len() < cols {
-        row.push("  ".to_string());
-    }
-    row
+/// Можно ли начать таким текстом строку без `|`: он не примется за пункт
+/// списка, заголовок, цитату и не будет пустым.
+fn starts_line_safely(text: &str) -> bool {
+    let after = text.trim_start_matches(|ch: char| ch.is_ascii_digit());
+    text.starts_with(char::is_alphanumeric) && !after.starts_with(['.', ')'])
 }
 
 /// Экранировать `|`, набранную в ячейке, чтобы она не делила ячейку.
@@ -291,183 +472,12 @@ pub fn escape_cell_pipes(text: &str) -> String {
     out
 }
 
-fn write_row(cells: &[String]) -> String {
-    let mut line = String::from("|");
-    for cell in cells {
-        line.push_str(cell);
-        line.push('|');
-    }
-    line.push('\n');
-    line
-}
-
-fn write_align(alignments: &[ColAlign]) -> String {
-    let mut line = String::from("|");
-    for align in alignments {
-        line.push_str(match align {
-            ColAlign::None => " --- ",
-            ColAlign::Left => " :--- ",
-            ColAlign::Center => " :---: ",
-            ColAlign::Right => " ---: ",
-        });
-        line.push('|');
-    }
-    line.push('\n');
-    line
-}
-
-fn format_md_table(header: &[String], alignments: &[ColAlign], rows: &[Vec<String>]) -> String {
-    let cols = header.len().max(1);
-    let header = pad_row(header.to_vec(), cols);
-    let mut alignments = alignments.to_vec();
-    alignments.resize(cols, ColAlign::None);
-    let mut out = write_row(&header);
-    out.push_str(&write_align(&alignments));
-    for row in rows {
-        out.push_str(&write_row(&pad_row(row.clone(), cols)));
-    }
-    out
-}
-
 fn map_align(value: pulldown_cmark::Alignment) -> ColAlign {
     match value {
         pulldown_cmark::Alignment::None => ColAlign::None,
         pulldown_cmark::Alignment::Left => ColAlign::Left,
         pulldown_cmark::Alignment::Center => ColAlign::Center,
         pulldown_cmark::Alignment::Right => ColAlign::Right,
-    }
-}
-
-struct Building {
-    start: usize,
-    end: usize,
-    alignments: Vec<ColAlign>,
-    header: Vec<TableCell>,
-    rows: Vec<Vec<TableCell>>,
-    in_head: bool,
-    cell_start: Option<usize>,
-    cell_end: Option<usize>,
-    row_cells: Vec<TableCell>,
-    head_end: Option<usize>,
-    first_body_start: Option<usize>,
-}
-
-impl Building {
-    fn finish(self, source: &str) -> Option<MdTable> {
-        if self.header.is_empty() {
-            return None;
-        }
-        let head_end = self.head_end.unwrap_or(self.start);
-        let body_start = self.first_body_start.unwrap_or(self.end);
-        let align_start = head_end;
-        let align_end = body_start;
-        if align_start > align_end || align_end > source.len() {
-            return None;
-        }
-        Some(MdTable {
-            start: self.start,
-            end: self.end.min(source.len()),
-            align_start,
-            align_end,
-            alignments: self.alignments,
-            header: self.header,
-            rows: self.rows,
-        })
-    }
-}
-
-/// Строка выравнивания GFM: в каждой ячейке хотя бы один `-`, по краям
-/// может стоять `:`. Подходят и короткие `|-|-|`, `|:-:|`.
-fn is_align_line(line: &str) -> bool {
-    let trimmed = line.trim();
-    let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
-    let inner = inner.strip_suffix('|').unwrap_or(inner);
-    if inner.trim().is_empty() || (!trimmed.contains('|') && !trimmed.contains(':')) {
-        return false;
-    }
-    inner.split('|').all(|cell| {
-        let cell = cell.trim();
-        let cell = cell.strip_prefix(':').unwrap_or(cell);
-        let cell = cell.strip_suffix(':').unwrap_or(cell);
-        !cell.is_empty() && cell.chars().all(|ch| ch == '-')
-    })
-}
-
-/// Ячейки строки таблицы по `|`. Экранированная `\|` ячейку не делит
-/// (так в Obsidian пишут `[[заметка\|подпись]]`). Крайние `|` необязательны.
-fn pipe_row_cells(source: &str, line_start: usize, line: &str) -> Vec<TableCell> {
-    let line = line.trim_end_matches('\n').trim_end_matches('\r');
-    if !line.contains('|') {
-        return Vec::new();
-    }
-    let lead = line.len() - line.trim_start_matches([' ', '\t']).len();
-    let mut cells = Vec::new();
-    let mut i = if line[lead..].starts_with('|') {
-        lead + 1
-    } else {
-        0
-    };
-    let mut cell_at = line_start + i;
-    let mut escaped = false;
-    while i < line.len() {
-        let ch = line[i..].chars().next().unwrap();
-        if ch == '|' && !escaped {
-            cells.push(TableCell {
-                start: cell_at,
-                end: line_start + i,
-                text: source[cell_at..line_start + i].to_string(),
-            });
-            cell_at = line_start + i + 1;
-        }
-        escaped = ch == '\\' && !escaped;
-        i += ch.len_utf8();
-    }
-    // Последняя ячейка без закрывающей `|`.
-    let tail_end = line_start + line.trim_end().len();
-    if tail_end > cell_at && !source[cell_at..tail_end].trim().is_empty() {
-        cells.push(TableCell {
-            start: cell_at,
-            end: tail_end,
-            text: source[cell_at..tail_end].to_string(),
-        });
-    }
-    cells
-}
-
-/// pulldown-cmark режет колонки по строке `---`. Число `|` в строках может быть больше.
-fn refine_from_pipes(source: &str, table: &mut MdTable) {
-    let end = table.end.min(source.len());
-    let mut pos = table.start.min(end);
-    let mut header = Vec::new();
-    let mut rows = Vec::new();
-    let mut seen_align = false;
-    while pos < end {
-        let rest = &source[pos..end];
-        let width = rest.find('\n').map(|i| i + 1).unwrap_or(rest.len());
-        let line = &source[pos..pos + width];
-        if is_align_line(line) {
-            seen_align = true;
-            pos += width;
-            continue;
-        }
-        let cells = pipe_row_cells(source, pos, line);
-        if !cells.is_empty() {
-            if !seen_align && header.is_empty() {
-                header = cells;
-            } else {
-                rows.push(cells);
-            }
-        }
-        pos += width;
-    }
-    if header.is_empty() {
-        return;
-    }
-    let cols = header.len();
-    table.header = header;
-    table.rows = rows;
-    if table.alignments.len() < cols {
-        table.alignments.resize(cols, ColAlign::None);
     }
 }
 
@@ -508,11 +518,6 @@ mod tests {
 
     #[test]
     fn short_alignment_line_is_recognised() {
-        assert!(is_align_line("|-|-|"));
-        assert!(is_align_line("| :-: | -: |"));
-        assert!(is_align_line("--|--"));
-        assert!(!is_align_line("| a | - |"));
-        assert!(!is_align_line("| |"));
         let src = "| a | b |\n|-|-|\n| 1 | 2 |\n";
         let table = &parse_tables(src)[0];
         assert_eq!(table.row_count(), 2);
@@ -658,5 +663,282 @@ mod tests {
         let next = replace_cell(source, 0, 0, 0, " [[other]] ").unwrap();
         assert!(next.contains("[[other]]"));
         assert!(!next.contains("[[note]]"));
+    }
+
+    #[test]
+    fn dash_row_and_paragraph_below_survive_edits() {
+        let src =
+            "| a | b |\n|---|---|\n| - | - |\n| 1 | 2 |\nАбзац сразу под таблицей\n\nдальше\n";
+        let table = &parse_tables(src)[0];
+        assert_eq!(table.rows.len(), 3);
+        assert_eq!(table.cell(1, 0).unwrap().text, " - ");
+        assert_eq!(table.cell(3, 0).unwrap().text, "Абзац сразу под таблицей");
+        assert_eq!(
+            insert_row_at(src, 0, 1).unwrap(),
+            "| a | b |\n|---|---|\n| - | - |\n|  |  |\n| 1 | 2 |\nАбзац сразу под таблицей\n\nдальше\n"
+        );
+        assert_eq!(
+            delete_row_at(src, 0, 2).unwrap(),
+            "| a | b |\n|---|---|\n| - | - |\nАбзац сразу под таблицей\n\nдальше\n"
+        );
+        assert_eq!(
+            insert_column_at(src, 0, 1).unwrap(),
+            "| a |  | b |\n|---| --- |---|\n| - |  | - |\n| 1 |  | 2 |\nАбзац сразу под таблицей\n\nдальше\n"
+        );
+        assert_eq!(
+            delete_column_at(src, 0, 0).unwrap(),
+            "| b |\n|---|\n| - |\n| 2 |\nАбзац сразу под таблицей\n\nдальше\n"
+        );
+    }
+
+    #[test]
+    fn edits_keep_other_bytes() {
+        let src =
+            "до\n\n| имя     |  кол |\n|:--------|-----:|\n| яблоки  |    3 |  \n| чай|1|\n\nпосле";
+        assert_eq!(
+            add_row(src, 0).unwrap(),
+            "до\n\n| имя     |  кол |\n|:--------|-----:|\n| яблоки  |    3 |  \n| чай|1|\n|  |  |\n\nпосле"
+        );
+        assert_eq!(
+            add_column(src, 0).unwrap(),
+            "до\n\n| имя     |  кол |  |\n|:--------|-----:| --- |\n| яблоки  |    3 |  |  \n| чай|1|  |\n\nпосле"
+        );
+        assert_eq!(
+            delete_column_at(src, 0, 1).unwrap(),
+            "до\n\n| имя     |\n|:--------|\n| яблоки  |  \n| чай|\n\nпосле"
+        );
+    }
+
+    #[test]
+    fn quote_list_crlf_and_bom() {
+        let quote = "> |a|b|\n>|---|---|\n> |1|2|\n\nтекст\n";
+        let table = &parse_tables(quote)[0];
+        assert_eq!(table.rows.len(), 1);
+        assert_eq!(table.cell(1, 1).unwrap().text, "2");
+        assert_eq!(
+            insert_row_at(quote, 0, 1).unwrap(),
+            "> |a|b|\n>|---|---|\n> |1|2|\n>|  |  |\n\nтекст\n"
+        );
+        assert_eq!(
+            delete_column_at(quote, 0, 0).unwrap(),
+            "> |b|\n>|---|\n> |2|\n\nтекст\n"
+        );
+
+        let list = "- пункт\n\n  > | a | b |\n  > |---|---|\n  > | 1 | 2 |\n\n- | x | y |\n  |---|---|\n  | 3 | 4 |\n";
+        assert_eq!(parse_tables(list).len(), 2);
+        assert_eq!(
+            insert_row_at(list, 0, 0).unwrap(),
+            list.replace("  > | 1", "  > |  |  |\n  > | 1")
+        );
+        assert_eq!(
+            insert_row_at(list, 1, 0).unwrap(),
+            list.replace("  | 3", "  |  |  |\n  | 3")
+        );
+        assert_eq!(
+            delete_row_at(list, 1, 1).unwrap(),
+            list.replace("  | 3 | 4 |\n", "")
+        );
+
+        let crlf = "| a | b |\r\n|---|---|\r\n| 1 | 2 |\r\nконец\r\n\r\n";
+        assert_eq!(
+            insert_row_at(crlf, 0, 0).unwrap(),
+            "| a | b |\r\n|---|---|\r\n|  |  |\r\n| 1 | 2 |\r\nконец\r\n\r\n"
+        );
+        assert_eq!(
+            insert_column_at(crlf, 0, 0).unwrap(),
+            "|  | a | b |\r\n| --- |---|---|\r\n|  | 1 | 2 |\r\nконец\r\n\r\n"
+        );
+
+        let bom = "\u{feff}| a | b |\n|---|---|\n| 1 | 2 |";
+        let table = &parse_tables(bom)[0];
+        assert_eq!(table.cell(0, 0).unwrap().text, " a ");
+        assert_eq!(&bom[table.header[0].start..table.header[0].end], " a ");
+        // В файле без перевода строки в конце его не появляется.
+        assert_eq!(add_row(bom, 0).unwrap(), format!("{bom}\n|  |  |"));
+        assert_eq!(
+            delete_row_at(bom, 0, 1).unwrap(),
+            "\u{feff}| a | b |\n|---|---|"
+        );
+    }
+
+    #[test]
+    fn tables_without_outer_pipes_stay_tables() {
+        let src = "a | b\n--|--\n1 | 2\n";
+        for (next, want) in [
+            (
+                insert_column_at(src, 0, 0),
+                [["", "a", "b"], ["", "1", "2"]],
+            ),
+            (
+                insert_column_at(src, 0, 1),
+                [["a", "", "b"], ["1", "", "2"]],
+            ),
+            (
+                insert_column_at(src, 0, 2),
+                [["a", "b", ""], ["1", "2", ""]],
+            ),
+        ] {
+            let next = next.unwrap();
+            let table = &parse_tables(&next)[0];
+            for (row, cells) in want.iter().enumerate() {
+                for (col, text) in cells.iter().enumerate() {
+                    let cell = table.cell(row, col).unwrap_or_else(|| panic!("{next}"));
+                    assert_eq!(cell.text.trim(), *text, "{next}");
+                }
+            }
+        }
+        for (col, head, body) in [(0, "b", "2"), (1, "a", "1")] {
+            let next = delete_column_at(src, 0, col).unwrap();
+            let table = &parse_tables(&next)[0];
+            assert_eq!(table.column_count(), 1, "{next}");
+            assert_eq!(table.cell(0, 0).unwrap().text.trim(), head);
+            assert_eq!(table.cell(1, 0).unwrap().text.trim(), body);
+        }
+    }
+
+    #[test]
+    fn set_cell_keeps_padding_and_reports_no_change() {
+        let src = "| имя     |  кол |\n|---------|-----:|\n| яблоки  |    3 |\n|x|\n||а|\n";
+        assert_eq!(set_cell(src, 0, 1, 0, "яблоки"), None);
+        assert_eq!(set_cell(src, 0, 1, 1, " 3 "), None);
+        assert_eq!(set_cell(src, 0, 2, 1, "  "), None);
+        assert_eq!(set_cell(src, 0, 4, 0, "а"), None);
+        assert_eq!(set_cell(src, 0, 1, 2, "а"), None);
+        assert_eq!(set_cell(src, 1, 0, 0, "а"), None);
+        assert_eq!(set_cell(src, 0, usize::MAX, 0, "а"), None);
+        let swap = |from: &str, to: &str| Some(src.replacen(from, to, 1));
+        assert_eq!(
+            set_cell(src, 0, 1, 0, "груши"),
+            swap("| яблоки  |", "| груши  |")
+        );
+        assert_eq!(set_cell(src, 0, 0, 1, "шт"), swap("  кол |", "  шт |"));
+        assert_eq!(set_cell(src, 0, 1, 1, ""), swap("|    3 |", "|     |"));
+        assert_eq!(set_cell(src, 0, 2, 1, "y"), swap("|x|", "|x| y |"));
+        assert_eq!(
+            set_cell(src, 0, 3, 0, "a|b\nc"),
+            swap("||а|", "| a\\|b c |а|")
+        );
+        assert_eq!(set_cell(src, 0, 2, 0, "\\"), swap("|x|", "|\\ |"));
+    }
+
+    #[test]
+    fn set_cell_fills_padded_blank_and_open_rows() {
+        let src = "| a      | b |\n|--------|---|\n|        |   |\n";
+        assert_eq!(
+            set_cell(src, 0, 1, 0, "чай").unwrap(),
+            "| a      | b |\n|--------|---|\n| чай    |   |\n"
+        );
+        let open = "> a | b | c\n> --|---|--\n> 1 | 2 | 3\n> низ\n";
+        let get = |row: usize, col: usize, value: &str| {
+            let next = set_cell(open, 0, row, col, value).unwrap();
+            let table = &parse_tables(&next)[0];
+            assert_eq!(table.rows.len(), 2, "{next}");
+            assert_eq!(table.column_count(), 3, "{next}");
+            assert_eq!(table.cell(row, col).unwrap().text.trim(), value, "{next}");
+            next
+        };
+        assert_eq!(get(1, 0, "7"), open.replace("> 1 |", "> 7 |"));
+        assert_eq!(get(2, 0, "верх"), open.replace("низ", "верх"));
+        assert_eq!(get(2, 2, "x"), open.replace("низ", "низ |  | x |"));
+        for value in ["", "# x", "- x", "1. x", "> x", "---"] {
+            for row in [0, 1, 2] {
+                get(row, 0, value);
+            }
+        }
+        for col in [1, 2] {
+            get(0, col, "");
+            get(1, col, "");
+        }
+    }
+
+    /// Перебор мелких таблиц: сетка совпадает с разбором pulldown-cmark,
+    /// а правки меняют ровно то, что просили.
+    #[test]
+    fn edits_agree_with_the_parser_on_many_tables() {
+        let heads = ["| a | b |", "a | b", "a|b |", "|a|b"];
+        let rows = [
+            "| 1 | 2 |",
+            "3 | 4",
+            "|5|",
+            "||6|",
+            "| 7 | 8 | 9 |",
+            "низ",
+            "x \\| y | z",
+            "|a\\\\|b|c|",
+            "| - | - |",
+            "|  |",
+            "10 |  | 11",
+            "`a|b` | c",
+        ];
+        let texts = |source: &str| -> Vec<Vec<String>> {
+            let table = &parse_tables(source)[0];
+            (0..table.row_count())
+                .map(|row| {
+                    (0..table.column_count())
+                        .map(|col| {
+                            let cell = table.cell(row, col);
+                            cell.map_or(String::new(), |cell| cell.text.trim().to_string())
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        for head in heads {
+            for first in rows {
+                for second in rows {
+                    for (prefix, eol) in [("", "\n"), ("> ", "\n"), ("", "\r\n")] {
+                        let source = [head, "-|:-:", first, second, "", "конец"]
+                            .map(|line| format!("{prefix}{line}"))
+                            .join(eol);
+                        let grid = texts(&source);
+                        assert_eq!(grid.len(), 3, "{source}");
+                        let events = Parser::new_ext(&source, Options::ENABLE_TABLES);
+                        let count = events
+                            .filter(|event| matches!(event, Event::Start(Tag::TableRow)))
+                            .count();
+                        assert_eq!(count, 2, "{source}");
+                        for at in 0..=2 {
+                            let next = insert_row_at(&source, 0, at).unwrap();
+                            let mut want = grid.clone();
+                            want.insert(at + 1, vec![String::new(); 2]);
+                            assert_eq!(texts(&next), want, "{next}");
+                            let back = delete_row_at(&next, 0, at + 1);
+                            assert_eq!(back.as_deref(), Some(source.as_str()));
+                        }
+                        for col in 0..2 {
+                            let next = insert_column_at(&source, 0, col).unwrap();
+                            let mut want = grid.clone();
+                            for (row, cells) in want.iter_mut().enumerate() {
+                                if row > 0 && [first, second][row - 1] == "низ" {
+                                    cells.push(String::new());
+                                } else {
+                                    cells.insert(col, String::new());
+                                }
+                            }
+                            assert_eq!(texts(&next), want, "{source}\n->\n{next}");
+                            let next = delete_column_at(&source, 0, col).unwrap();
+                            for (row, cells) in texts(&next).iter().enumerate() {
+                                let text = if row > 0 && [first, second][row - 1] == "низ" {
+                                    "низ"
+                                } else {
+                                    grid[row][1 - col].as_str()
+                                };
+                                assert_eq!(cells[0], text, "{source}\n->\n{next}");
+                            }
+                            for row in 0..3 {
+                                for value in ["", "- я", "слово"] {
+                                    let mut want = grid.clone();
+                                    want[row][col] = value.to_string();
+                                    match set_cell(&source, 0, row, col, value) {
+                                        Some(next) => assert_eq!(texts(&next), want, "{next}"),
+                                        None => assert_eq!(grid, want, "{source}"),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

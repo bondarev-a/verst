@@ -1,4 +1,6 @@
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+
+use crate::markdown;
 
 /// Участок Markdown для меток режима рендеринга.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,32 +70,39 @@ enum Frame {
 /// Смещения по исходному тексту, без переписывания вики-ссылок.
 pub fn mark_spans(source: &str) -> Vec<MarkSpan> {
     // Метка порядка байтов остаётся в буфере редактора, но мешает разбору
-    // первой строки. Разбираем текст без неё и сдвигаем смещения обратно.
-    let text = crate::markdown::strip_bom(source);
-    let bom = source.len() - text.len();
-    let mut out = spans_of(text);
-    if bom > 0 {
-        for span in &mut out {
-            span.start += bom;
-            span.end += bom;
-        }
+    // первой строки, а шапка YAML иначе читается как линия и заголовок.
+    // Разбираем текст без них и сдвигаем смещения обратно.
+    let (front, body) = markdown::split_frontmatter(source);
+    let base = source.len() - body.len();
+    let mut out = spans_of(body);
+    for span in &mut out {
+        span.start += base;
+        span.end += base;
+    }
+    // Шапка показывается как блок кода: моноширинно, без меток заголовка.
+    if let Some(front) = front {
+        let span = MarkSpan {
+            kind: MarkKind::CodeBlock,
+            start: base - front.len(),
+            end: base - front.len() + front.trim_end().len(),
+        };
+        out.insert(0, span);
     }
     out
 }
 
 fn spans_of(source: &str) -> Vec<MarkSpan> {
-    let mut options = Options::empty();
-    options.insert(Options::ENABLE_TABLES);
-    options.insert(Options::ENABLE_STRIKETHROUGH);
-    options.insert(Options::ENABLE_TASKLISTS);
-    // Шапка YAML иначе читается как линия и заголовок второго уровня.
-    options.insert(Options::ENABLE_YAML_STYLE_METADATA_BLOCKS);
-    let parser = Parser::new_ext(source, options).into_offset_iter();
+    let parser = Parser::new_ext(source, markdown::options()).into_offset_iter();
+    // Где `[[` — просто текст: по тем же правилам, что в предпросмотре.
+    let mut literal = markdown::definition_ranges(&parser);
 
     let mut out = Vec::new();
     let mut stack: Vec<Frame> = Vec::new();
 
     for (event, range) in parser {
+        if markdown::is_literal(&event, &range, source) {
+            literal.push(range.clone());
+        }
         // Содержимое конструкции начинается с первого вложенного события
         // любого вида: текста, кода, начала вложенного тега. Иначе у
         // «# `код`» или «[**x**](url)» обрамление внешней рамки не пряталось.
@@ -175,11 +184,10 @@ fn spans_of(source: &str) -> Vec<MarkSpan> {
                     });
                 }
             }
-            // Шапка показывается как блок кода: моноширинно, без меток заголовка.
-            Event::Start(Tag::CodeBlock(_)) | Event::Start(Tag::MetadataBlock(_)) => {
+            Event::Start(Tag::CodeBlock(_)) => {
                 stack.push(Frame::CodeBlock { full: range });
             }
-            Event::End(TagEnd::CodeBlock) | Event::End(TagEnd::MetadataBlock(_)) => {
+            Event::End(TagEnd::CodeBlock) => {
                 if let Some(Frame::CodeBlock { full }) = pop_code_block(&mut stack) {
                     out.push(MarkSpan {
                         kind: MarkKind::CodeBlock,
@@ -218,6 +226,10 @@ fn spans_of(source: &str) -> Vec<MarkSpan> {
             }
             Event::End(TagEnd::Link) => {
                 if let Some(Frame::Link { dest, full, texts }) = pop_link(&mut stack) {
+                    // `[[1]](адрес)` — вики-ссылка, её отметит `wiki_spans`.
+                    if markdown::wiki_at(source, full.start).is_some() {
+                        continue;
+                    }
                     let end = full.end.max(range.end);
                     if let Some(first) = texts.first() {
                         if first.start > full.start {
@@ -247,29 +259,25 @@ fn spans_of(source: &str) -> Vec<MarkSpan> {
             _ => {}
         }
     }
-    let code: Vec<(usize, usize)> = out
-        .iter()
-        .filter(|span| matches!(span.kind, MarkKind::Code | MarkKind::CodeBlock))
-        .map(|span| (span.start, span.end))
-        .collect();
-    wiki_spans(source, &code, &mut out);
+    wiki_spans(source, markdown::Literal::new(literal), &mut out);
     out
 }
 
 /// pulldown-cmark не знает `[[…]]`, поэтому вики-ссылки ищутся отдельно,
 /// вне кода, тем же разбором, что и в предпросмотре и индексе.
-fn wiki_spans(source: &str, code: &[(usize, usize)], out: &mut Vec<MarkSpan>) {
+fn wiki_spans(source: &str, mut literal: markdown::Literal, out: &mut Vec<MarkSpan>) {
     let mut at = 0;
     while let Some(found) = source[at..].find("[[") {
         let start = at + found;
-        let Some(link) = crate::markdown::wiki_at(source, start) else {
+        if let Some(end) = literal.covering(start) {
+            at = end;
+            continue;
+        }
+        let Some(link) = markdown::wiki_at(source, start) else {
             at = start + 1;
             continue;
         };
         at = link.end;
-        if code.iter().any(|(a, b)| start < *b && link.end > *a) {
-            continue;
-        }
         out.push(MarkSpan {
             kind: MarkKind::LinkMarkup,
             start,
@@ -510,8 +518,7 @@ mod tests {
             .iter()
             .find(|s| s.kind == MarkKind::CodeBlock)
             .unwrap();
-        assert_eq!(block.start, 0);
-        assert!(source[block.start..block.end].contains("tags: [проект]"));
+        assert_eq!(&source[block.start..block.end], "---\ntags: [проект]\n---");
     }
 
     #[test]
@@ -596,5 +603,32 @@ mod tests {
         assert!(!spans
             .iter()
             .any(|s| matches!(s.kind, MarkKind::WikiLink { .. })));
+    }
+
+    #[test]
+    fn wiki_link_is_marked_only_where_the_preview_opens_it() {
+        let source = "<!-- [[нет]] -->\n\n[a [[b]] c](d.md) [[1]](u.md) `[[код]]`\n";
+        let links: Vec<MarkKind> = mark_spans(source)
+            .into_iter()
+            .map(|span| span.kind)
+            .filter(|kind| matches!(kind, MarkKind::WikiLink { .. } | MarkKind::Link { .. }))
+            .collect();
+        assert_eq!(
+            links,
+            vec![
+                MarkKind::Link {
+                    dest: "d.md".to_string()
+                },
+                MarkKind::WikiLink {
+                    target: "1".to_string()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn text_between_rules_is_not_a_code_block() {
+        let spans = mark_spans("текст\n\n---\nмежду\n\n---\n");
+        assert!(!spans.iter().any(|s| s.kind == MarkKind::CodeBlock));
     }
 }

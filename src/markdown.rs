@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 
-use pulldown_cmark::{html, CowStr, Event, LinkType, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{html, CowStr, Event, LinkType, OffsetIter, Options, Parser, Tag, TagEnd};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Heading {
@@ -32,108 +32,147 @@ pub fn strip_bom(text: &str) -> &str {
     text.strip_prefix('\u{feff}').unwrap_or(text)
 }
 
+/// Разметка, которую понимают и предпросмотр, и редактор, и индекс ссылок.
+/// Шапка YAML сюда не входит: её отделяет `split_frontmatter`.
+pub(crate) fn options() -> Options {
+    Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS
+}
+
+/// Заголовки заметки — те же, что показывает предпросмотр. Текст берётся как
+/// написан, с разметкой внутри, но без знаков самого заголовка.
 pub fn headings(source: &str) -> Vec<Heading> {
-    let source = strip_bom(source);
+    let (front, body) = split_frontmatter(source);
+    let mut lines = LineCount::new(body, front);
     let mut out = Vec::new();
-    let mut in_fence = false;
-    // Строки шапки YAML пропускаются: `# комментарий` в ней не заголовок.
-    let skip = match split_frontmatter(source) {
-        (Some(front), _) => front.lines().count(),
-        (None, _) => 0,
-    };
-    for (line, raw) in source.lines().enumerate().skip(skip) {
-        let trimmed = raw.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if in_fence {
-            continue;
-        }
-        let hashes = trimmed.chars().take_while(|c| *c == '#').count();
-        if !(1..=6).contains(&hashes) {
-            continue;
-        }
-        let rest = &trimmed[hashes..];
-        if !rest.starts_with(' ') && !rest.starts_with('\t') {
-            continue;
-        }
-        let text = rest.trim();
-        if text.is_empty() {
-            continue;
-        }
-        out.push(Heading {
-            level: hashes as u8,
-            text: text.to_string(),
-            line,
-        });
-    }
-    out
-}
-
-pub fn extract_links(source: &str) -> Vec<RawLink> {
-    let source = strip_bom(source);
-    let mut out = Vec::new();
-    let mut in_fence = false;
-    for (line_index, raw) in source.lines().enumerate() {
-        let trimmed = raw.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if in_fence {
-            continue;
-        }
-        scan_line(raw, line_index, &mut out);
-    }
-    out
-}
-
-fn scan_line(line: &str, line_index: usize, out: &mut Vec<RawLink>) {
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    let mut code = false;
-    while i < bytes.len() {
-        if bytes[i] == b'`' {
-            code = !code;
-            i += 1;
-            continue;
-        }
-        if code || bytes[i] != b'[' {
-            i += 1;
-            continue;
-        }
-        if let Some(link) = wiki_at(line, i) {
-            // `[[#Раздел]]` ведёт в тот же файл: в графе это не ребро.
-            if !link.parts.target.is_empty() {
-                out.push(RawLink {
-                    kind: LinkKind::Wiki,
-                    target: link.parts.target.to_string(),
-                    line: line_index,
-                });
+    // Начало, уровень и границы содержимого открытого заголовка.
+    let mut open: Option<(usize, u8, Option<Range<usize>>)> = None;
+    for (event, range) in Parser::new_ext(body, options()).into_offset_iter() {
+        match event {
+            Event::Start(Tag::Heading { level, .. }) => {
+                open = Some((range.start, level as u8, None));
             }
-            i = link.end;
-            continue;
-        }
-        if i == 0 || bytes[i - 1] != b'!' {
-            if let Some(close) = find_byte(bytes, i + 1, b']') {
-                if bytes.get(close + 1) == Some(&b'(') {
-                    if let Some(url_end) = find_byte(bytes, close + 2, b')') {
-                        let target = line[close + 2..url_end].trim().to_string();
-                        if is_local_markdown_target(&target) {
-                            out.push(RawLink {
-                                kind: LinkKind::Markdown,
-                                target,
-                                line: line_index,
-                            });
-                        }
-                        i = url_end + 1;
-                        continue;
-                    }
+            Event::End(TagEnd::Heading(_)) => {
+                let Some((start, level, Some(inner))) = open.take() else {
+                    continue;
+                };
+                // Подчёркнутый заголовок может занимать несколько строк.
+                let text: Vec<&str> = body[inner].split_whitespace().collect();
+                if !text.is_empty() {
+                    out.push(Heading {
+                        level,
+                        text: text.join(" "),
+                        line: lines.at(start),
+                    });
+                }
+            }
+            Event::End(_) => {}
+            _ => {
+                if let Some((_, _, inner)) = &mut open {
+                    *inner = Some(match inner.take() {
+                        Some(seen) => seen.start..seen.end.max(range.end),
+                        None => range,
+                    });
                 }
             }
         }
-        i += 1;
+    }
+    out
+}
+
+/// Номера строк для смещений, которые идут по возрастанию.
+struct LineCount<'a> {
+    body: &'a str,
+    at: usize,
+    line: usize,
+}
+
+impl<'a> LineCount<'a> {
+    /// `front` — шапка перед `body`: её строки входят в счёт.
+    fn new(body: &'a str, front: Option<&str>) -> Self {
+        Self {
+            body,
+            at: 0,
+            line: front.map_or(0, count_newlines),
+        }
+    }
+
+    fn at(&mut self, offset: usize) -> usize {
+        self.line += count_newlines(&self.body[self.at..offset]);
+        self.at = offset;
+        self.line
+    }
+}
+
+fn count_newlines(text: &str) -> usize {
+    text.bytes().filter(|byte| *byte == b'\n').count()
+}
+
+pub fn extract_links(source: &str) -> Vec<RawLink> {
+    extract_links_and_tags(source).0
+}
+
+/// Ссылки и теги заметки за один разбор: индексу нужны и те и другие.
+pub(crate) fn extract_links_and_tags(source: &str) -> (Vec<RawLink>, Vec<String>) {
+    let (front, body) = split_frontmatter(source);
+    let mut links = Vec::new();
+    let mut tags = Vec::new();
+    if let Some(front) = front {
+        collect_frontmatter_tags(front, &mut tags);
+        // Вики-ссылки в свойствах заметки (`related: "[[Другая]]"`).
+        for (line, text) in front.lines().enumerate() {
+            let mut at = 0;
+            while let Some(found) = text[at..].find("[[") {
+                let Some(link) = wiki_at(text, at + found) else {
+                    at += found + 1;
+                    continue;
+                };
+                at = link.end;
+                push_wiki(&mut links, link.parts.target, line);
+            }
+        }
+    }
+    let parsed = parse_body(body);
+    let mut markdown = parsed.links.into_iter().peekable();
+    let mut lines = LineCount::new(body, front);
+    let push_markdown = |links: &mut Vec<RawLink>, line: usize, target: String| {
+        if is_local_markdown_target(&target) {
+            links.push(RawLink {
+                kind: LinkKind::Markdown,
+                target,
+                line,
+            });
+        }
+    };
+    for (range, token) in Tokens::new(body, parsed.literal) {
+        let target = match token {
+            Token::Tag(tag) => {
+                push_tag(&mut tags, tag);
+                continue;
+            }
+            Token::Wiki(parts) => parts.target,
+        };
+        // Ссылки идут в порядке текста, обычные и вики вперемежку.
+        while let Some((start, target)) = markdown.next_if(|(start, _)| *start < range.start) {
+            push_markdown(&mut links, lines.at(start), target);
+        }
+        // `[[имя]]` при определении `[имя]: …` — всё равно вики-ссылка.
+        while markdown.next_if(|(start, _)| *start < range.end).is_some() {}
+        push_wiki(&mut links, target, lines.at(range.start));
+    }
+    for (start, target) in markdown {
+        push_markdown(&mut links, lines.at(start), target);
+    }
+    (links, tags)
+}
+
+/// `[[#Раздел]]` ведёт в тот же файл: в графе это не ребро.
+fn push_wiki(links: &mut Vec<RawLink>, target: &str, line: usize) {
+    if !target.is_empty() {
+        links.push(RawLink {
+            kind: LinkKind::Wiki,
+            target: target.to_string(),
+            line,
+        });
     }
 }
 
@@ -202,12 +241,18 @@ pub fn wiki_at(text: &str, start: usize) -> Option<WikiLink<'_>> {
     if !rest.starts_with("[[") {
         return None;
     }
-    let line = &rest[..rest.find('\n').unwrap_or(rest.len())];
-    let close = line[2..].find("]]")? + 2;
-    let inner = &line[2..close];
-    if inner.contains('[') {
-        return None;
+    // Дальше первой `[` или конца строки не смотрим: иначе строка из одних
+    // `[[` без `]]` просматривалась бы до конца на каждой скобке.
+    let bytes = rest.as_bytes();
+    let mut close = 2;
+    loop {
+        match bytes.get(close)? {
+            b'[' | b'\n' => return None,
+            b']' if bytes.get(close + 1) == Some(&b']') => break,
+            _ => close += 1,
+        }
     }
+    let inner = &rest[2..close];
     let parts = wiki_parts(inner)?;
     let shown = match inner.find('|') {
         Some(bar) if parts.alias.is_some() => start + 2 + bar + 1,
@@ -238,14 +283,6 @@ fn is_local_markdown_target(target: &str) -> bool {
     true
 }
 
-fn find_byte(bytes: &[u8], from: usize, needle: u8) -> Option<usize> {
-    bytes
-        .get(from..)?
-        .iter()
-        .position(|byte| *byte == needle)
-        .map(|i| i + from)
-}
-
 pub fn normalize(path: PathBuf) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
@@ -260,13 +297,16 @@ pub fn normalize(path: PathBuf) -> PathBuf {
     out
 }
 
+/// Файл, на который ведёт ссылка Markdown: `%20` и прочие коды раскрыты,
+/// раздел отброшен. Есть ли такой файл, не проверяется.
 pub fn resolve_markdown(from: &Path, raw: &str) -> Option<PathBuf> {
     if !is_local_markdown_target(raw) {
         return None;
     }
-    let raw = raw.split(['#', '?']).next().unwrap_or(raw).trim();
+    let (path, _) = split_target(raw);
+    let path = decode_path(path).unwrap_or_else(|| path.to_string());
     let base = from.parent().unwrap_or(Path::new(""));
-    Some(normalize(base.join(raw)))
+    Some(normalize(base.join(path)))
 }
 
 pub fn resolve_wiki(name: &str, pin: &Path, files: &[PathBuf]) -> Vec<PathBuf> {
@@ -375,18 +415,17 @@ pub fn render_html(
     let rewriter = Rewriter {
         from,
         source,
+        sections: OnceCell::new(),
         pin,
         lookup: WikiLookup::new(files),
         href,
     };
-    let rewritten = rewriter.rewrite(source);
-    let mut options = Options::empty();
-    options.insert(Options::ENABLE_TABLES);
-    options.insert(Options::ENABLE_STRIKETHROUGH);
-    options.insert(Options::ENABLE_TASKLISTS);
-    // Шапка YAML (`---` … `---` в начале файла) — метаданные, а не линия и
-    // заголовок второго уровня. В HTML она не выводится, как в Obsidian.
-    options.insert(Options::ENABLE_YAML_STYLE_METADATA_BLOCKS);
+    // Шапка YAML — метаданные: в HTML она не выводится, как в Obsidian.
+    // Отделяем её сами: pulldown-cmark с ENABLE_YAML_STYLE_METADATA_BLOCKS
+    // прятал бы и текст между двумя `---` в середине заметки.
+    let (front, body) = split_frontmatter(source);
+    let first_line = front.map_or(0, count_newlines);
+    let rewritten = rewriter.rewrite(body);
     // Номер строки события — двоичным поиском по началам строк. Подсчёт `\n`
     // с начала файла на каждое событие был квадратичным: 200 мс на 200 КБ.
     let newlines: Vec<usize> = rewritten
@@ -395,35 +434,60 @@ pub fn render_html(
         .filter(|(_, byte)| *byte == b'\n')
         .map(|(index, _)| index)
         .collect();
-    let parser = Parser::new_ext(&rewritten, options).into_offset_iter();
     let mut events = Vec::new();
-    let mut seen_line = None;
+    let mut anchors = Anchors { last: None };
     let mut in_code = false;
-    for (event, range) in parser {
-        let event = rewrite_link_event(event, from, href);
-        let line = newlines.partition_point(|at| *at < range.start);
-        if !in_code && seen_line != Some(line) {
-            events.push(Event::Html(CowStr::from(format!(
-                r#"<span id="twl{line}"></span>"#
-            ))));
-            seen_line = Some(line);
+    let mut in_html = false;
+    let mut images = 0usize;
+    for (event, range) in Parser::new_ext(&rewritten, options()).into_offset_iter() {
+        let event = rewriter.link_event(event);
+        let line = first_line + newlines.partition_point(|at| *at < range.start);
+        match &event {
+            // У конца блока номер его начала: такой якорь был бы повтором.
+            Event::End(tag) => {
+                match tag {
+                    TagEnd::CodeBlock => in_code = false,
+                    TagEnd::HtmlBlock => in_html = false,
+                    TagEnd::Image => images = images.saturating_sub(1),
+                    _ => {}
+                }
+                events.push(event);
+                continue;
+            }
+            // Между `<tr>` и `<td>` якорю не место: разбор HTML вынес бы его
+            // перед таблицей. Он встаёт в первую ячейку строки.
+            Event::Start(Tag::TableHead | Tag::TableRow) => {
+                events.push(event);
+                continue;
+            }
+            Event::Start(Tag::TableCell) => {
+                events.push(event);
+                events.extend(anchors.at(line));
+                continue;
+            }
+            // Строки кода: пустой `<span>` в начале строки не виден и в
+            // скопированный текст не попадает.
+            Event::Text(text) if in_code => {
+                for (index, piece) in text.split_inclusive('\n').enumerate() {
+                    events.extend(anchors.at(line + index));
+                    events.push(Event::Text(CowStr::from(piece.to_string())));
+                }
+                continue;
+            }
+            _ => {}
         }
-        // Внутри кода и шапки якоря строк не вставляются: в коде они стали бы
-        // текстом, а шапку писатель HTML не выводит, кроме сырого HTML.
-        if matches!(
-            event,
-            Event::Start(Tag::CodeBlock(_)) | Event::Start(Tag::MetadataBlock(_))
-        ) {
-            in_code = true;
+        // Сырой HTML не рвём: якорь попал бы внутрь многострочного тега.
+        // Подпись картинки — атрибут, в ней тоже нет места тегам.
+        if !in_code && !in_html && images == 0 {
+            events.extend(anchors.at(line));
         }
-        let ends_code = matches!(
-            event,
-            Event::End(TagEnd::CodeBlock) | Event::End(TagEnd::MetadataBlock(_))
-        );
+        match &event {
+            Event::Start(Tag::CodeBlock(_)) => in_code = true,
+            Event::Start(Tag::HtmlBlock) => in_html = true,
+            Event::Start(Tag::Image { .. }) => images += 1,
+            _ => {}
+        }
         events.push(event);
-        if ends_code {
-            in_code = false;
-        }
     }
     let mut body = String::new();
     html::push_html(&mut body, events.into_iter());
@@ -446,6 +510,7 @@ pub fn render_html(
   {missing_css}
   img {{ max-width: 100%; }}
   [id^="twl"] {{ display: inline-block; width: 0; height: 1em; vertical-align: top; }}
+  pre [id^="twl"] {{ display: inline; }}
 </style>
 </head>
 <body>
@@ -455,10 +520,21 @@ pub fn render_html(
     )
 }
 
-#[cfg(test)]
-fn line_at_byte(source: &str, byte: usize) -> usize {
-    let end = byte.min(source.len());
-    source[..end].bytes().filter(|byte| *byte == b'\n').count()
+/// Якоря строк `twlN` для прокрутки предпросмотра: номера только растут.
+struct Anchors {
+    last: Option<usize>,
+}
+
+impl Anchors {
+    fn at(&mut self, line: usize) -> Option<Event<'static>> {
+        if self.last.is_some_and(|last| line <= last) {
+            return None;
+        }
+        self.last = Some(line);
+        Some(Event::Html(CowStr::from(format!(
+            r#"<span id="twl{line}"></span>"#
+        ))))
+    }
 }
 
 /// Переписывает вики-ссылки и теги в обычные ссылки Markdown до разбора.
@@ -466,69 +542,65 @@ struct Rewriter<'a, F: Fn(LocalLink) -> String> {
     from: &'a Path,
     /// Текст текущего файла: по нему ищется заголовок у `[[#Раздел]]`.
     source: &'a str,
+    /// Его разделы: в оглавлении из ссылок они нужны каждой строке.
+    sections: OnceCell<Sections>,
     pin: Option<&'a Path>,
     lookup: WikiLookup<'a>,
     href: &'a F,
 }
 
 impl<F: Fn(LocalLink) -> String> Rewriter<'_, F> {
-    fn rewrite(&self, source: &str) -> String {
-        let (front, body) = split_frontmatter(source);
-        let mut out = String::with_capacity(source.len() + 64);
-        if let Some(front) = front {
-            out.push_str(front);
+    /// `body` — текст без шапки. Число строк не меняется.
+    fn rewrite(&self, body: &str) -> String {
+        let mut out = String::with_capacity(body.len() + 64);
+        let mut at = 0;
+        for (range, token) in Tokens::new(body, parse_body(body).literal) {
+            out.push_str(&body[at..range.start]);
+            at = range.end;
+            match token {
+                Token::Wiki(parts) => out.push_str(&self.wiki_markdown(&parts)),
+                Token::Tag(name) => out.push_str(&format!(
+                    "[{}]({})",
+                    &body[range],
+                    (self.href)(LocalLink::Tag { name })
+                )),
+            }
         }
-        let mut literal = Literal::new(literal_ranges(body, false));
-        let mut base = 0;
-        for piece in body.split_inclusive('\n') {
-            let line = piece.trim_end_matches(['\n', '\r']);
-            self.rewrite_line(line, base, &mut literal, &mut out);
-            out.push_str(&piece[line.len()..]);
-            base += piece.len();
-        }
+        out.push_str(&body[at..]);
         out
     }
 
-    /// `base` — смещение строки в теле заметки, по нему сверяется `literal`.
-    fn rewrite_line(&self, line: &str, base: usize, literal: &mut Literal, out: &mut String) {
-        let bytes = line.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            // Код и сырой HTML переносятся как есть: там нет ни ссылок, ни тегов.
-            if let Some(end) = literal.covering(base + i) {
-                let stop = (end - base).min(line.len());
-                out.push_str(&line[i..stop]);
-                i = stop;
-                continue;
+    /// Строка раздела в этом же файле.
+    fn line_here(&self, fragment: &str) -> Option<usize> {
+        find_fragment(self.source, fragment, &self.sections)
+    }
+
+    fn link_event<'e>(&self, event: Event<'e>) -> Event<'e> {
+        match event {
+            Event::Start(Tag::Link {
+                link_type,
+                dest_url,
+                title,
+                id,
+            }) if link_type != LinkType::Email => {
+                let local = match dest_url.strip_prefix('#') {
+                    // Ссылка на раздел этого файла; нет раздела — остаётся как есть.
+                    Some(fragment) => self
+                        .line_here(&decode_path(fragment).unwrap_or_else(|| fragment.to_string()))
+                        .map(|line| LocalLink::Open {
+                            path: self.from.to_path_buf(),
+                            line: Some(line),
+                        }),
+                    None => classify_local(&dest_url, self.from),
+                };
+                Event::Start(Tag::Link {
+                    link_type,
+                    dest_url: local.map_or(dest_url, |link| CowStr::from((self.href)(link))),
+                    title,
+                    id,
+                })
             }
-            if bytes[i] == b'[' {
-                if let Some(link) = wiki_at(line, i) {
-                    out.push_str(&self.wiki_markdown(&link.parts));
-                    i = link.end;
-                    continue;
-                }
-                if i == 0 || bytes[i - 1] != b'!' {
-                    out.push('[');
-                    i += 1;
-                    if let Some(end) = skip_link_label_and_dest(bytes, i) {
-                        out.push_str(&line[i..end]);
-                        i = end;
-                    }
-                    continue;
-                }
-            }
-            if let Some(tag) = tag_at(line, i) {
-                out.push_str(&format!(
-                    "[{}]({})",
-                    &line[i..tag.end],
-                    (self.href)(LocalLink::Tag { name: tag.name })
-                ));
-                i = tag.end;
-                continue;
-            }
-            let ch = line[i..].chars().next().unwrap_or(' ');
-            out.push(ch);
-            i += ch.len_utf8();
+            other => other,
         }
     }
 
@@ -537,9 +609,7 @@ impl<F: Fn(LocalLink) -> String> Rewriter<'_, F> {
         let link = if target.is_empty() {
             LocalLink::Open {
                 path: self.from.to_path_buf(),
-                line: parts
-                    .fragment
-                    .and_then(|fragment| fragment_line(self.source, fragment)),
+                line: parts.fragment.and_then(|fragment| self.line_here(fragment)),
             }
         } else {
             match self.pin {
@@ -600,84 +670,139 @@ fn escape_label(text: &str) -> String {
 
 /// Теги заметки: `#тег` в тексте и `tags:` в шапке YAML. Один и тот же тег в обоих местах совпадает.
 pub fn extract_tags(source: &str) -> Vec<String> {
-    let mut tags = Vec::new();
-    let (front, body) = split_frontmatter(source);
-    if let Some(front) = front {
-        collect_frontmatter_tags(front, &mut tags);
-    }
-    let mut literal = Literal::new(literal_ranges(body, true));
-    let mut i = 0;
-    while let Some(found) = body[i..].find(['#', '[']) {
-        let at = i + found;
-        if let Some(end) = literal.covering(at) {
-            i = end.max(at + 1);
-            continue;
-        }
-        // `[[#Раздел]]` и `[[Заметка#Раздел]]` — ссылки, а не теги.
-        if body.as_bytes()[at] == b'[' {
-            i = wiki_at(body, at).map_or(at + 1, |link| link.end);
-            continue;
-        }
-        if let Some(tag) = tag_at(body, at) {
-            push_tag(&mut tags, tag.name);
-            i = tag.end;
-            continue;
-        }
-        i = at + 1;
-    }
-    tags
+    extract_links_and_tags(source).1
 }
 
-/// Участки тела заметки, где `#` и `[[` — просто текст: код строчный,
-/// блоком в ограде и с отступом, сырой HTML (`<a href="#x">`). С `links`
-/// ещё и обычные ссылки целиком (`[текст](#раздел)`). Разбор тот же, что у
-/// предпросмотра, так что границы кода совпадают с показанными.
-/// Участки отсортированы и не пересекаются.
-fn literal_ranges(body: &str, links: bool) -> Vec<Range<usize>> {
-    let mut options = Options::empty();
-    options.insert(Options::ENABLE_TABLES);
-    options.insert(Options::ENABLE_STRIKETHROUGH);
-    options.insert(Options::ENABLE_TASKLISTS);
-    let mut ranges: Vec<Range<usize>> = Vec::new();
-    for (event, range) in Parser::new_ext(body, options).into_offset_iter() {
-        let literal = match event {
-            Event::Start(Tag::CodeBlock(_))
-            | Event::Start(Tag::HtmlBlock)
-            | Event::Code(_)
-            | Event::Html(_)
-            | Event::InlineHtml(_) => true,
-            Event::Start(Tag::Link { .. }) => links,
-            _ => false,
-        };
-        if literal && range.start < range.end {
-            ranges.push(range);
-        }
-    }
-    ranges.sort_by_key(|range| range.start);
-    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
-    for range in ranges {
-        match merged.last_mut() {
-            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
-            _ => merged.push(range),
-        }
-    }
-    merged
+enum Token<'a> {
+    Wiki(WikiParts<'a>),
+    Tag(String),
 }
 
-/// Проход по участкам `literal_ranges` с растущими смещениями: каждая
-/// проверка — без пересчёта строки с начала.
-struct Literal {
+/// Вики-ссылки и теги в теле заметки по порядку. Общий проход для
+/// предпросмотра и индекса: что открывается в одном, видно и в другом.
+struct Tokens<'a> {
+    body: &'a str,
+    literal: Literal,
+    at: usize,
+}
+
+impl<'a> Tokens<'a> {
+    fn new(body: &'a str, literal: Literal) -> Self {
+        Self {
+            body,
+            literal,
+            at: 0,
+        }
+    }
+}
+
+impl<'a> Iterator for Tokens<'a> {
+    type Item = (Range<usize>, Token<'a>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while let Some(found) = self.body[self.at..].find(['#', '[']) {
+            let at = self.at + found;
+            if let Some(end) = self.literal.covering(at) {
+                self.at = end;
+                continue;
+            }
+            // `[[#Раздел]]` и `[[Заметка#Раздел]]` — ссылки, а не теги.
+            if self.body.as_bytes()[at] == b'[' {
+                if let Some(link) = wiki_at(self.body, at) {
+                    self.at = link.end;
+                    return Some((at..link.end, Token::Wiki(link.parts)));
+                }
+            } else if let Some(tag) = tag_at(self.body, at) {
+                self.at = tag.end;
+                return Some((at..tag.end, Token::Tag(tag.name)));
+            }
+            self.at = at + 1;
+        }
+        None
+    }
+}
+
+/// Тело заметки глазами pulldown-cmark, разбор тот же, что у предпросмотра.
+struct ParsedBody {
+    literal: Literal,
+    /// Обычные ссылки: начало и адрес, как его прочёл Markdown.
+    links: Vec<(usize, String)>,
+}
+
+fn parse_body(body: &str) -> ParsedBody {
+    let parser = Parser::new_ext(body, options()).into_offset_iter();
+    let mut ranges = definition_ranges(&parser);
+    let mut links = Vec::new();
+    for (event, range) in parser {
+        if !is_literal(&event, &range, body) {
+            continue;
+        }
+        if let Event::Start(Tag::Link {
+            link_type,
+            dest_url,
+            ..
+        }) = event
+        {
+            if link_type != LinkType::Email {
+                links.push((range.start, dest_url.into_string()));
+            }
+        }
+        ranges.push(range);
+    }
+    ParsedBody {
+        literal: Literal::new(ranges),
+        links,
+    }
+}
+
+/// Участок, где `#` и `[[` — просто текст: код строчный, блоком в ограде и с
+/// отступом, сырой HTML (`<a href="#x">`), обычные ссылки и картинки целиком
+/// (`[текст](#раздел)`). `[[1]](адрес)` остаётся вики-ссылкой, как в Obsidian.
+pub(crate) fn is_literal(event: &Event, range: &Range<usize>, body: &str) -> bool {
+    match event {
+        Event::Start(Tag::CodeBlock(_))
+        | Event::Start(Tag::HtmlBlock)
+        | Event::Code(_)
+        | Event::Html(_)
+        | Event::InlineHtml(_) => true,
+        Event::Start(Tag::Link { .. }) => wiki_at(body, range.start).is_none(),
+        Event::Start(Tag::Image { .. }) => wiki_at(body, range.start + 1).is_none(),
+        _ => false,
+    }
+}
+
+/// Определения `[метка]: адрес` событий не дают, но переписывать в них нечего.
+pub(crate) fn definition_ranges(parser: &OffsetIter) -> Vec<Range<usize>> {
+    let definitions = parser.reference_definitions().iter();
+    definitions.map(|(_, link)| link.span.clone()).collect()
+}
+
+/// Проход по участкам `is_literal` с растущими смещениями: каждая проверка —
+/// без пересчёта с начала. Участки отсортированы и не пересекаются.
+pub(crate) struct Literal {
     ranges: Vec<Range<usize>>,
     at: usize,
 }
 
 impl Literal {
-    fn new(ranges: Vec<Range<usize>>) -> Self {
-        Self { ranges, at: 0 }
+    pub(crate) fn new(mut ranges: Vec<Range<usize>>) -> Self {
+        ranges.retain(|range| range.start < range.end);
+        ranges.sort_by_key(|range| range.start);
+        let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            match merged.last_mut() {
+                Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+                _ => merged.push(range),
+            }
+        }
+        Self {
+            ranges: merged,
+            at: 0,
+        }
     }
 
     /// Конец участка, внутри которого лежит `pos`. Смещения не убывают.
-    fn covering(&mut self, pos: usize) -> Option<usize> {
+    pub(crate) fn covering(&mut self, pos: usize) -> Option<usize> {
         while self
             .ranges
             .get(self.at)
@@ -708,7 +833,7 @@ struct FoundTag {
     end: usize,
 }
 
-/// Тег `#имя` ровно в `index`. Код и HTML отсекает вызывающий по `literal_ranges`.
+/// Тег `#имя` ровно в `index`. Код и HTML отсекает вызывающий по `Literal`.
 fn tag_at(line: &str, index: usize) -> Option<FoundTag> {
     if line.as_bytes().get(index) != Some(&b'#') {
         return None;
@@ -768,28 +893,22 @@ fn push_tag(tags: &mut Vec<String>, tag: String) {
     }
 }
 
-fn split_frontmatter(source: &str) -> (Option<&str>, &str) {
+/// Шапка YAML и тело заметки, оба без метки порядка байтов. Границы те же,
+/// что у pulldown-cmark: закрывают `---` или `...`, первая строка не пустая.
+pub(crate) fn split_frontmatter(source: &str) -> (Option<&str>, &str) {
     let source = strip_bom(source);
-    let Some(rest) = source.strip_prefix("---") else {
-        return (None, source);
-    };
-    let Some(rest) = rest
-        .strip_prefix("\r\n")
-        .or_else(|| rest.strip_prefix('\n'))
-    else {
-        return (None, source);
-    };
-    let mut offset = 0;
-    for line in rest.split_inclusive('\n') {
-        let bare = line.trim_end_matches(['\r', '\n']);
-        if bare == "---" {
-            let delimiter = source.len() - rest.len();
-            let end = delimiter + offset + line.len();
-            return (Some(&source[..end]), &source[end..]);
-        }
-        offset += line.len();
-        if offset > 16_384 {
-            break;
+    let mut end = 0;
+    for (index, line) in source.split_inclusive('\n').enumerate() {
+        end += line.len();
+        let bare = line.trim_end();
+        let closed = matches!(bare, "---" | "...");
+        match index {
+            0 if bare == "---" => {}
+            0 => break,
+            1 if closed || bare.is_empty() => break,
+            _ if closed => return (Some(&source[..end]), &source[end..]),
+            _ if end > 16_384 => break,
+            _ => {}
         }
     }
     (None, source)
@@ -877,36 +996,6 @@ fn split_tag_list(raw: &str) -> Vec<String> {
     out
 }
 
-fn skip_link_label_and_dest(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut i = start;
-    let mut depth = 1;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'[' => depth += 1,
-            b']' => {
-                depth -= 1;
-                if depth == 0 {
-                    if bytes.get(i + 1) == Some(&b'(') {
-                        i += 2;
-                        while i < bytes.len() && bytes[i] != b')' {
-                            i += 1;
-                        }
-                        if i < bytes.len() {
-                            i += 1;
-                        }
-                    } else {
-                        i += 1;
-                    }
-                    return Some(i);
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
 pub fn encode_path(path: &str) -> String {
     let mut out = String::new();
     for byte in path.bytes() {
@@ -941,53 +1030,15 @@ pub fn decode_path(encoded: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-fn rewrite_link_event<'a>(
-    event: Event<'a>,
-    from: &Path,
-    href: &impl Fn(LocalLink) -> String,
-) -> Event<'a> {
-    match event {
-        Event::Start(Tag::Link {
-            link_type,
-            dest_url,
-            title,
-            id,
-        }) if link_type != LinkType::Email => {
-            if let Some(link) = classify_local(&dest_url, from) {
-                Event::Start(Tag::Link {
-                    link_type,
-                    dest_url: CowStr::from(href(link)),
-                    title,
-                    id,
-                })
-            } else {
-                Event::Start(Tag::Link {
-                    link_type,
-                    dest_url,
-                    title,
-                    id,
-                })
-            }
-        }
-        other => other,
-    }
-}
-
 fn classify_local(dest: &str, from: &Path) -> Option<LocalLink> {
-    if !is_local_markdown_target(dest) {
-        return None;
-    }
-    let (raw_path, fragment) = split_target(dest);
-    let decoded = decode_path(raw_path).unwrap_or_else(|| raw_path.to_string());
-    let base = from.parent().unwrap_or(Path::new(""));
-    let resolved = normalize(base.join(decoded));
+    let resolved = resolve_markdown(from, dest)?;
     let Some(file) = existing_file(&resolved) else {
         return Some(LocalLink::Missing {
             label: resolved.to_string_lossy().into_owned(),
         });
     };
-    let fragment =
-        fragment.and_then(|value| decode_path(value).or_else(|| Some(value.to_string())));
+    let (_, fragment) = split_target(dest);
+    let fragment = fragment.map(|value| decode_path(value).unwrap_or_else(|| value.to_string()));
     let line = fragment.and_then(|value| heading_line(&file, &value));
     Some(LocalLink::Open { path: file, line })
 }
@@ -1059,6 +1110,12 @@ fn heading_line(path: &Path, fragment: &str) -> Option<usize> {
 /// Заголовок сравнивается без учёта регистра или по слагу; у вложенного
 /// `#Глава#Часть` берётся последний.
 pub fn fragment_line(text: &str, fragment: &str) -> Option<usize> {
+    find_fragment(text, fragment, &OnceCell::new())
+}
+
+/// `sections` заполняется, только когда нужны заголовки, и годится для
+/// следующих ссылок на тот же текст.
+fn find_fragment(text: &str, fragment: &str, sections: &OnceCell<Sections>) -> Option<usize> {
     let fragment = fragment.trim();
     if let Some(block) = fragment.strip_prefix('^') {
         let mark = format!("^{}", block.trim());
@@ -1072,15 +1129,47 @@ pub fn fragment_line(text: &str, fragment: &str) -> Option<usize> {
     if wanted.is_empty() {
         return None;
     }
-    let lower = wanted.to_lowercase();
-    let want = slug(wanted);
-    headings(text)
-        .into_iter()
-        .find(|heading| {
-            heading.text.to_lowercase() == lower
-                || (!want.is_empty() && slug(&heading.text) == want)
-        })
-        .map(|heading| heading.line)
+    sections
+        .get_or_init(|| Sections::new(&headings(text)))
+        .line(wanted)
+}
+
+/// Строки заголовков по написанию. Одинаковые заголовки — остаётся первый.
+#[derive(Default)]
+struct Sections {
+    exact: HashMap<String, usize>,
+    slugs: HashMap<String, usize>,
+    /// Слаги без дефисов. GitHub выбрасывает знаки препинания из адреса
+    /// раздела: `Blocking I/O` — `#blocking-io`, а не `#blocking-i-o`.
+    letters: HashMap<String, usize>,
+}
+
+impl Sections {
+    fn new(headings: &[Heading]) -> Self {
+        let mut out = Self::default();
+        for heading in headings {
+            let slug = slug(&heading.text);
+            let lower = heading.text.to_lowercase();
+            out.exact.entry(lower).or_insert(heading.line);
+            if !slug.is_empty() {
+                let letters = slug.replace('-', "");
+                out.letters.entry(letters).or_insert(heading.line);
+                out.slugs.entry(slug).or_insert(heading.line);
+            }
+        }
+        out
+    }
+
+    fn line(&self, wanted: &str) -> Option<usize> {
+        let slug = slug(wanted);
+        let exact = self.exact.get(&wanted.to_lowercase());
+        exact
+            .into_iter()
+            .chain(self.slugs.get(&slug))
+            .min()
+            .or_else(|| self.letters.get(&slug.replace('-', "")))
+            .copied()
+    }
 }
 
 pub fn heading_slug(text: &str) -> String {
@@ -1109,23 +1198,6 @@ fn strip_remote_images(html: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn line_lookup_matches_counting() {
-        let text = "# Заголовок\n\nабзац\r\nещё\n\n| а | б |\n|---|---|\n| 1 | 2 |\nконец";
-        let newlines: Vec<usize> = text
-            .bytes()
-            .enumerate()
-            .filter(|(_, byte)| *byte == b'\n')
-            .map(|(index, _)| index)
-            .collect();
-        for byte in (0..=text.len()).filter(|b| text.is_char_boundary(*b)) {
-            assert_eq!(
-                newlines.partition_point(|at| *at < byte),
-                line_at_byte(text, byte)
-            );
-        }
-    }
 
     #[test]
     fn heading_slug_keeps_numbers_and_words() {
@@ -1314,7 +1386,8 @@ title: Заметка
         let marked = render_html("до\n```\nкод\n```\n", &from, None, &[], &href, "");
         assert!(marked.contains(r#"id="twl0""#));
         assert!(marked.contains(r#"id="twl1""#));
-        assert!(!marked.contains(r#"id="twl2""#));
+        assert!(marked.contains(r#"<pre><code><span id="twl2"></span>код"#));
+        assert!(!marked.contains(r#"id="twl3""#));
         assert!(!html.contains("href=\"note.md\""));
         assert!(!html.contains("twopen:"));
         let missing = render_html("[нет](./missing.md)", &from, None, &[], &href, "missing:");
@@ -1477,5 +1550,229 @@ title: Заметка
         let raw = "/home/alex/заметка.md";
         let back = decode_path(&encode_path(raw)).unwrap();
         assert_eq!(back, raw);
+    }
+
+    fn page(source: &str, from: &Path) -> String {
+        render_html(source, from, None, &[], &href, "missing:")
+    }
+
+    /// Номера якорей строк по порядку.
+    fn anchors(html: &str) -> Vec<usize> {
+        html.split(r#"<span id="twl"#)
+            .skip(1)
+            .map(|rest| rest[..rest.find('"').unwrap()].parse().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn index_sees_every_link_the_preview_opens() {
+        let source = "\
+---
+up: \"[[Верх]]\"
+---
+[a](my%20note.md) [b](<my note.md>) [c](a(1).md)
+[d](b.md \"заголовок\") [e][r] [[Вики]] и [f]
+[много
+строк](c.md) `[нет](x.md)` <a@b.c> ![рис](i.png)
+[![рис](i.png)](d.md) [см. [[Внутри]]] \\[нет](y.md)
+
+```` md
+``` 
+[нет](z.md) [[нет]]
+```
+````
+
+    [[код]]
+
+[r]: ref.md#часть
+[f]: <f 1.md>
+";
+        let links: Vec<(usize, LinkKind, String)> = extract_links(source)
+            .into_iter()
+            .map(|link| (link.line, link.kind, link.target))
+            .collect();
+        let md = |line, target: &str| (line, LinkKind::Markdown, target.to_string());
+        let wiki = |line, target: &str| (line, LinkKind::Wiki, target.to_string());
+        assert_eq!(
+            links,
+            vec![
+                wiki(1, "Верх"),
+                md(3, "my%20note.md"),
+                md(3, "my note.md"),
+                md(3, "a(1).md"),
+                md(4, "b.md"),
+                md(4, "ref.md#часть"),
+                wiki(4, "Вики"),
+                md(4, "f 1.md"),
+                md(5, "c.md"),
+                md(7, "d.md"),
+                wiki(7, "Внутри"),
+            ]
+        );
+        assert_eq!(
+            resolve_markdown(Path::new("/repo/i.md"), "my%20note.md#x"),
+            Some(PathBuf::from("/repo/my note.md"))
+        );
+    }
+
+    #[test]
+    fn section_link_opens_this_file() {
+        let from = Path::new("/repo/index.md");
+        let source = "# Начало\n[вниз](#второй-раздел) [и](#%D0%BD%D0%B0%D1%87%D0%B0%D0%BB%D0%BE) [нет](#нет)\n\nВторой раздел\n---\n";
+        let html = page(source, from);
+        assert!(
+            html.contains(r#"<a href="open:/repo/index.md:3">вниз</a>"#),
+            "{html}"
+        );
+        assert!(html.contains(r#"<a href="open:/repo/index.md:0">и</a>"#));
+        assert!(html.contains(&format!("<a href=\"#{}\">нет</a>", encode_path("нет"))));
+        assert!(extract_links(source).is_empty());
+        let github = "# Blocking I/O: зачем?\n";
+        assert_eq!(fragment_line(github, "blocking-io-зачем"), Some(0));
+        assert_eq!(fragment_line(github, "blocking"), None);
+    }
+
+    #[test]
+    fn preview_anchors_are_unique_and_stay_inside_tables() {
+        let source = "\
+# Тема
+абзац
+вторая строка
+
+| а | б |
+|---|---|
+| 1 | 2 |
+| 3 | 4 |
+
+- пункт
+  - вложенный
+
+```rust
+fn a() {}
+
+let b = \"<b>\";
+```
+
+<div
+  class=\"x\">
+html
+</div>
+
+![под
+пись](x.png) конец
+
+    отступ
+    ещё
+
+последний
+";
+        let html = page(source, Path::new("/repo/index.md"));
+        let seen = anchors(&html);
+        assert!(seen.windows(2).all(|pair| pair[0] < pair[1]), "{seen:?}");
+        for line in [0, 1, 2, 4, 6, 7, 9, 10, 12, 13, 14, 15, 18, 23, 26, 27, 29] {
+            assert!(seen.contains(&line), "нет строки {line}: {seen:?}");
+        }
+        assert!(
+            html.contains(r#"<tr><td><span id="twl6"></span>1</td>"#),
+            "{html}"
+        );
+        assert!(!html.contains("<tr><span"));
+        assert!(!html.contains("</tr><span"));
+        assert!(html.contains("<div\n  class=\"x\">\nhtml\n</div>"));
+        assert!(html.contains(r#"alt="под пись""#), "{html}");
+        // Без якорей текст блока кода прежний.
+        let code = &html[html.find("<pre>").unwrap()..html.find("</pre>").unwrap()];
+        let mut plain = String::new();
+        for (index, part) in code.split("<span id=\"twl").enumerate() {
+            plain.push_str(if index == 0 {
+                part
+            } else {
+                part.split_once("</span>").unwrap().1
+            });
+        }
+        assert_eq!(
+            plain,
+            "<pre><code class=\"language-rust\">fn a() {}\n\nlet b = \"&lt;b&gt;\";\n</code>"
+        );
+        // CRLF и цитата не сбивают номера.
+        let crlf = page(
+            "> ```\r\n> а\r\n> б\r\n> ```\r\n\r\nконец\r\n",
+            Path::new("/i.md"),
+        );
+        assert_eq!(anchors(&crlf), vec![0, 1, 2, 5]);
+    }
+
+    #[test]
+    fn text_between_rules_is_not_hidden_metadata() {
+        let source = "первый\n\n---\nмежду линиями\n\n---\n\nконец\n";
+        let html = page(source, Path::new("/repo/index.md"));
+        assert!(html.contains("между линиями"), "{html}");
+    }
+
+    #[test]
+    fn headings_follow_the_preview() {
+        let source = "\
+```` md
+```
+# нет
+```
+# и тут нет
+````
+``` код ``` просто строка
+# Видно ##
+
+    # код с отступом
+
+Большой
+===
+Поменьше
+из двух строк
+---
+~~~
+```
+# нет
+~~~
+### `Код` и **жир**
+#
+";
+        let found: Vec<(u8, String, usize)> = headings(source)
+            .into_iter()
+            .map(|heading| (heading.level, heading.text, heading.line))
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                (1, "Видно".to_string(), 7),
+                (1, "Большой".to_string(), 11),
+                (2, "Поменьше из двух строк".to_string(), 13),
+                (3, "`Код` и **жир**".to_string(), 20),
+            ]
+        );
+    }
+
+    #[test]
+    fn brackets_without_a_pair_take_linear_time() {
+        for piece in ["[", "[[", "[[а", "[а", "`[[`а", "[[[a]"] {
+            let text = piece.repeat(200_000 / piece.len());
+            let started = std::time::Instant::now();
+            extract_links(&text);
+            extract_tags(&text);
+            page(&text, Path::new("/repo/index.md"));
+            crate::markup::mark_spans(&text);
+            let took = started.elapsed();
+            assert!(took.as_millis() < 1500, "{piece}: {took:?}");
+        }
+    }
+
+    #[test]
+    fn tags_and_wiki_links_skip_definitions_and_image_captions() {
+        let source = "![рис #нет](i.png) [x #да] [р][r] [[1]](u.md)\n\n[r]: #тоже-нет\n";
+        assert_eq!(extract_tags(source), vec!["да".to_string()]);
+        let html = page(source, Path::new("/repo/index.md"));
+        assert_eq!(html.matches("tag:").count(), 1, "{html}");
+        assert!(html.contains(r#"alt="рис #нет""#), "{html}");
+        let links = extract_links(source);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].kind, LinkKind::Wiki);
     }
 }

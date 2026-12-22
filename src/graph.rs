@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::index::LinkIndex;
@@ -74,16 +74,16 @@ pub fn layout(index: &LinkIndex, current: Option<&Path>, width: f64, height: f64
             current: is_current,
         });
     }
+    let places: HashMap<&Path, usize> = paths
+        .iter()
+        .enumerate()
+        .map(|(at, path)| (path.as_path(), at))
+        .collect();
     let mut edges = Vec::new();
-    for (from_index, from) in paths.iter().enumerate() {
-        for target in index.outgoing_of(from) {
-            if let Some(to_index) = paths.iter().position(|path| path == target) {
-                if from_index != to_index {
-                    edges.push(GraphEdge {
-                        from: from_index,
-                        to: to_index,
-                    });
-                }
+    for (from, path) in paths.iter().enumerate() {
+        for target in index.outgoing_of(path) {
+            if let Some(&to) = places.get(target.as_path()).filter(|to| **to != from) {
+                edges.push(GraphEdge { from, to });
             }
         }
     }
@@ -95,33 +95,90 @@ pub fn layout(index: &LinkIndex, current: Option<&Path>, width: f64, height: f64
 /// файлы пространства. Порядок не зависит от обхода HashMap, так что граф
 /// не перескакивает между переиндексациями.
 fn select_nodes(index: &LinkIndex, current: Option<&Path>) -> Vec<PathBuf> {
-    let mut degree: HashMap<&Path, usize> = HashMap::new();
-    for (from, targets) in &index.outgoing {
-        *degree.entry(from.as_path()).or_default() += targets.len();
-        for target in targets {
-            *degree.entry(target.as_path()).or_default() += 1;
+    // Байты сравниваются намного быстрее путей по частям; полное сравнение —
+    // только если так не нашлось.
+    let current = current.filter(|path| {
+        let bytes = path.as_os_str();
+        index.files.iter().any(|file| file.as_os_str() == bytes)
+            || index.files.iter().any(|file| file == path)
+    });
+    let mut chosen = Vec::new();
+    chosen.extend(current.map(Path::to_path_buf));
+    let mut busiest = Busiest::new(MAX_NODES - chosen.len());
+    let mut alone = true;
+    if let Some(path) = current {
+        let (outgoing, incoming) = (index.outgoing_of(path), index.incoming_of(path));
+        let mut seen = HashSet::new();
+        for near in outgoing.iter().chain(incoming) {
+            if near != path && seen.insert(near) {
+                alone = false;
+                busiest.offer(degree(index, near), near);
+            }
         }
     }
-    let current = current.filter(|path| index.files.iter().any(|file| file == path));
-    let mut chosen = Vec::new();
-    let mut candidates: BTreeSet<&Path> = BTreeSet::new();
-    if let Some(path) = current {
-        chosen.push(path.to_path_buf());
-        candidates.extend(index.outgoing_of(path).iter().map(PathBuf::as_path));
-        candidates.extend(index.incoming_of(path).iter().map(PathBuf::as_path));
+    if alone {
+        // Степень узла — его исходящие плюс входящие: `incoming` хранит те же
+        // связи с другого конца. Второй конец ищется, только если узел ещё
+        // может попасть в отбор: поиск по пути — самое дорогое здесь.
+        let most = index.outgoing.values().map(Vec::len).max().unwrap_or(0);
+        for (path, sources) in &index.incoming {
+            if sources.len() + most >= busiest.floor() && current != Some(path) {
+                let outgoing = index.outgoing.get(path).map_or(0, Vec::len);
+                busiest.offer(sources.len() + outgoing, path);
+            }
+        }
+        for (path, targets) in &index.outgoing {
+            if targets.len() >= busiest.floor()
+                && current != Some(path)
+                && !index.incoming.contains_key(path)
+            {
+                busiest.offer(targets.len(), path);
+            }
+        }
     }
-    if candidates.iter().all(|item| Some(*item) == current) {
-        candidates.extend(degree.keys().copied());
-    }
-    if let Some(path) = current {
-        candidates.remove(path);
-    }
-    let mut ranked: Vec<&Path> = candidates.into_iter().collect();
-    // Сортировка устойчивая, а BTreeSet уже по пути: равные идут по алфавиту.
-    ranked.sort_by_key(|path| Reverse(degree.get(path).copied().unwrap_or(0)));
-    let room = MAX_NODES.saturating_sub(chosen.len());
-    chosen.extend(ranked.into_iter().take(room).map(Path::to_path_buf));
+    chosen.extend(busiest.into_paths());
     chosen
+}
+
+fn degree(index: &LinkIndex, path: &Path) -> usize {
+    index.outgoing_of(path).len() + index.incoming_of(path).len()
+}
+
+/// Самые связанные узлы, при равенстве — первые по пути. Держит не больше
+/// `room`, так что пространство не сортируется целиком.
+struct Busiest<'a> {
+    room: usize,
+    /// Сверху худший из отобранных.
+    heap: BinaryHeap<(Reverse<usize>, &'a Path)>,
+}
+
+impl<'a> Busiest<'a> {
+    fn new(room: usize) -> Self {
+        Self {
+            room,
+            heap: BinaryHeap::with_capacity(room + 1),
+        }
+    }
+
+    /// Узел с меньшей степенью в отбор уже не войдёт.
+    fn floor(&self) -> usize {
+        let worst = self.heap.peek().filter(|_| self.heap.len() == self.room);
+        worst.map_or(0, |(degree, _)| degree.0)
+    }
+
+    fn offer(&mut self, degree: usize, path: &'a Path) {
+        let node = (Reverse(degree), path);
+        if self.heap.len() < self.room {
+            self.heap.push(node);
+        } else if let Some(mut worst) = self.heap.peek_mut().filter(|worst| node < **worst) {
+            *worst = node;
+        }
+    }
+
+    fn into_paths(self) -> impl Iterator<Item = PathBuf> + 'a {
+        let nodes = self.heap.into_sorted_vec();
+        nodes.into_iter().map(|(_, path)| path.to_path_buf())
+    }
 }
 
 fn label_of(path: &Path) -> String {
@@ -172,13 +229,11 @@ mod tests {
         for n in 0..60 {
             let path = PathBuf::from(format!("/repo/заметка {n:02}.md"));
             files.push(path.clone());
-            targets.push(path.clone());
-            index.incoming.insert(path, vec![current.clone()]);
+            targets.push(path);
         }
         targets.push(hub.clone());
-        index.outgoing.insert(hub.clone(), vec![current.clone()]);
-        index.incoming.insert(current.clone(), vec![hub.clone()]);
-        index.outgoing.insert(current.clone(), targets);
+        index.set_file_outgoing(&hub, vec![current.clone()]);
+        index.set_file_outgoing(&current, targets);
         index.files = files;
         let first = select_nodes(&index, Some(&current));
         assert_eq!(first.len(), MAX_NODES);
@@ -201,9 +256,9 @@ mod tests {
         let d = PathBuf::from("/repo/г.md");
         index.files = vec![lonely.clone(), a.clone(), b.clone(), c.clone(), d.clone()];
         // Связей: б — 3, а и в — по 2, г — 1.
-        index.outgoing.insert(a.clone(), vec![b.clone(), c.clone()]);
-        index.outgoing.insert(c.clone(), vec![b.clone()]);
-        index.outgoing.insert(d.clone(), vec![b.clone()]);
+        index.set_file_outgoing(&a, vec![b.clone(), c.clone()]);
+        index.set_file_outgoing(&c, vec![b.clone()]);
+        index.set_file_outgoing(&d, vec![b.clone()]);
         let nodes = select_nodes(&index, Some(&lonely));
         assert_eq!(
             nodes,
