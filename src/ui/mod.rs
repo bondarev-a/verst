@@ -26,6 +26,30 @@ fn mode_from_dropdown(index: u32) -> ViewMode {
     }
 }
 
+/// Адрес каталога для относительных ссылок страницы. Без косой черты в конце
+/// последняя часть пути считается файлом, и соседние картинки не находились.
+fn folder_base_uri(folder: &Path) -> String {
+    let uri = gio::File::for_path(folder).uri();
+    format!("{}/", uri.trim_end_matches('/'))
+}
+
+/// Имя принтера «в файл» GTK переводит на язык системы.
+fn file_printer_name() -> String {
+    glib::dgettext(Some("gtk40"), "Print to File").to_string()
+}
+
+/// Отпечаток того, что показано в окне просмотра.
+fn page_print(parts: impl std::hash::Hash) -> u64 {
+    use std::hash::Hasher;
+    let mut print = std::collections::hash_map::DefaultHasher::new();
+    parts.hash(&mut print);
+    print.finish()
+}
+
+fn modified_time(path: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).and_then(|meta| meta.modified()).ok()
+}
+
 fn print_page(html: &str) -> String {
     html.replace(
         "</head>",
@@ -2513,6 +2537,11 @@ impl Ctx {
         self.apply_wrap();
         self.restore_carets(&session);
         self.state.borrow_mut().loading = false;
+        // Пока восстанавливалась сессия, страница не строилась: PDF или видео
+        // из прошлого запуска ждали конца индексации.
+        if self.focused_path().is_some_and(|path| kind::is_view_only(&path)) {
+            self.refresh_preview_now();
+        }
         self.save_session();
         // Индекс, заметки и проверка всех путей — после показа окна.
         let ctx = self.clone();
@@ -3483,7 +3512,10 @@ impl Ctx {
 
         let started = std::rc::Rc::new(std::cell::Cell::new(false));
         let ctx = self.clone();
-        let base_uri = gio::File::for_path(&base).uri();
+        // Размеры картинок и уменьшенные копии — как в просмотре: страница
+        // печати с огромными схемами занимала бы гигабайты.
+        let html = prepare_images(&html, &base, text_workspace::pictures::size);
+        let base_uri = folder_base_uri(&base);
         let host_failed = host.clone();
         web.connect_load_changed(move |web, event| {
             if event != webkit6::LoadEvent::Finished || started.replace(true) {
@@ -3495,7 +3527,7 @@ impl Ctx {
                 gtk4::PRINT_SETTINGS_OUTPUT_URI,
                 Some(&gio::File::for_path(&dest).uri()),
             );
-            settings.set_printer("Print to File");
+            settings.set_printer(&file_printer_name());
             let page = gtk4::PageSetup::new();
             page.set_paper_size(&gtk4::PaperSize::new(Some("iso_a4")));
             page.set_top_margin(16.0, gtk4::Unit::Mm);
@@ -3510,15 +3542,22 @@ impl Ctx {
             let dest_done = dest.clone();
             let alive = std::rc::Rc::new(std::cell::RefCell::new(None));
             let alive_done = alive.clone();
+            // finished приходит и после failed: сообщение об ошибке тут же
+            // сменялось на «PDF сохранён».
+            let failed = std::rc::Rc::new(std::cell::Cell::new(false));
+            let failed_done = failed.clone();
             operation.connect_finished(move |_| {
                 host_done.close();
-                ctx_done.set_status(&format!("PDF сохранён: {}", dest_done.display()));
+                if !failed_done.get() {
+                    ctx_done.set_status(&format!("PDF сохранён: {}", dest_done.display()));
+                }
                 alive_done.borrow_mut().take();
             });
             let host_failed = host.clone();
             let ctx_failed = ctx.clone();
             let alive_failed = alive.clone();
             operation.connect_failed(move |_, error| {
+                failed.set(true);
                 host_failed.close();
                 ctx_failed.set_status(&format!("Не удалось сохранить PDF: {}", error.message()));
                 alive_failed.borrow_mut().take();
@@ -3556,16 +3595,28 @@ impl Ctx {
             }
             kind::Shown::WebImage | kind::Shown::Pdf => {
                 self.clear_picture();
+                // Обновление списков или индекса не должно открывать PDF
+                // заново с первой страницы и сбрасывать звук в начало.
+                let page = (path.clone(), page_print(modified_time(&path)));
+                if self.page_is_shown(&page) {
+                    return;
+                }
                 self.arm_preview(matches!(kind::shown(&path), kind::Shown::Pdf));
                 let uri = gio::File::for_path(&path).uri();
                 self.expect_preview(&uri);
+                self.mark_page(page);
                 self.widgets.preview.load_uri(&uri);
                 return;
             }
             kind::Shown::Audio | kind::Shown::Video => {
                 self.clear_picture();
+                let page = (path.clone(), page_print(modified_time(&path)));
+                if self.page_is_shown(&page) {
+                    return;
+                }
                 self.arm_preview(false);
                 self.expect_preview(&gio::File::for_path(&path).uri());
+                self.mark_page(page);
                 self.widgets.preview.load_html(
                     &media_page(
                         &gio::File::for_path(&path).uri(),
@@ -3575,33 +3626,29 @@ impl Ctx {
                 );
                 return;
             }
-            kind::Shown::Svg => {
+            shown @ (kind::Shown::Svg | kind::Shown::Html) => {
                 self.clear_picture();
-                self.arm_preview(false);
                 let Some(text) = self.buffer_text(&path) else {
                     return;
                 };
-                let base = path.parent().unwrap_or_else(|| Path::new("/"));
-                self.expect_preview(&gio::File::for_path(base).uri());
-                self.widgets.preview.load_bytes(
-                    &glib::Bytes::from(text.as_bytes()),
-                    Some("image/svg+xml"),
-                    Some("UTF-8"),
-                    Some(&gio::File::for_path(base).uri()),
-                );
-                return;
-            }
-            kind::Shown::Html => {
-                self.clear_picture();
-                self.arm_preview(false);
-                let Some(text) = self.buffer_text(&path) else {
+                let page = (path.clone(), page_print(&text));
+                if self.page_is_shown(&page) {
                     return;
-                };
-                let base = path.parent().unwrap_or_else(|| Path::new("/"));
-                self.expect_preview(&gio::File::for_path(base).uri());
-                self.widgets
-                    .preview
-                    .load_html(&text, Some(&gio::File::for_path(base).uri()));
+                }
+                self.arm_preview(false);
+                let base = folder_base_uri(path.parent().unwrap_or_else(|| Path::new("/")));
+                self.expect_preview(&base);
+                self.mark_page(page);
+                if matches!(shown, kind::Shown::Svg) {
+                    self.widgets.preview.load_bytes(
+                        &glib::Bytes::from(text.as_bytes()),
+                        Some("image/svg+xml"),
+                        Some("UTF-8"),
+                        Some(&base),
+                    );
+                } else {
+                    self.widgets.preview.load_html(&text, Some(&base));
+                }
                 return;
             }
             kind::Shown::Text => {}
@@ -3616,6 +3663,17 @@ impl Ctx {
             return;
         }
         if view_mode != ViewMode::Preview {
+            // Страницу сейчас не видно, но звук и видео прежнего файла играли
+            // бы дальше.
+            let media = self
+                .state
+                .borrow()
+                .preview_page
+                .as_ref()
+                .is_some_and(|(shown, _)| shown != &path && kind::is_view_only(shown));
+            if media {
+                self.blank_preview();
+            }
             return;
         }
         let Some(text) = self.buffer_text(&path) else {
@@ -3694,14 +3752,9 @@ impl Ctx {
         // Каталог заметки как база: относительные картинки (![](pic.png))
         // находятся так же, как в редакторе. Без базы они не показывались.
         let folder = page.0.parent().unwrap_or_else(|| Path::new("/"));
-        let base = gio::File::for_path(folder).uri();
-        let base = format!("{}/", base.trim_end_matches('/'));
+        let base = folder_base_uri(folder);
         self.expect_preview(&base);
-        {
-            let mut state = self.state.borrow_mut();
-            state.preview_page = Some(page);
-            state.preview_loading = true;
-        }
+        self.mark_page(page);
         self.widgets.preview.load_html(html, Some(&base));
     }
 
@@ -3728,6 +3781,17 @@ impl Ctx {
         let uri = strip_fragment(uri);
         uri.starts_with("webkit-pdfjs-viewer:")
             || self.state.borrow().preview_expect.as_deref() == Some(uri)
+    }
+
+    fn page_is_shown(&self, page: &(PathBuf, u64)) -> bool {
+        self.state.borrow().preview_page.as_ref() == Some(page)
+    }
+
+    /// Запомнить, что загружается. Вызывать после expect_preview.
+    fn mark_page(&self, page: (PathBuf, u64)) {
+        let mut state = self.state.borrow_mut();
+        state.preview_page = Some(page);
+        state.preview_loading = true;
     }
 
     fn arm_preview(&self, javascript: bool) {

@@ -1092,13 +1092,22 @@ fn run_steps(ctx: Ctx, mut steps: Vec<Step>) {
                 let base = path.parent().map(std::path::Path::to_path_buf);
                 ctx.write_pdf(html, base.unwrap_or_default(), dest.clone());
             }
-            glib::timeout_add_local_once(Duration::from_millis(5000), move || {
+            let begun = Instant::now();
+            let mut steps = Some(steps);
+            glib::timeout_add_local(Duration::from_millis(100), move || {
+                let status = ctx.widgets.status.text();
+                if !status.contains("PDF") && begun.elapsed() < Duration::from_secs(40) {
+                    return glib::ControlFlow::Continue;
+                }
                 eprintln!(
-                    "PROF pdf: файл {:?} байт, строка состояния {:?}",
+                    "PROF pdf: {} мс, файл {:?} байт, строка состояния {status:?}",
+                    begun.elapsed().as_millis(),
                     std::fs::metadata(&dest).map(|m| m.len()).ok(),
-                    ctx.widgets.status.text()
                 );
-                run_steps(ctx, steps);
+                if let Some(steps) = steps.take() {
+                    run_steps(ctx.clone(), steps);
+                }
+                glib::ControlFlow::Break
             });
         }
         Step::DiskAppend => {
