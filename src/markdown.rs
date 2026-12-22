@@ -768,7 +768,7 @@ fn push_tag(tags: &mut Vec<String>, tag: String) {
     }
 }
 
-fn split_frontmatter(source: &str) -> (Option<&str>, &str) {
+pub(crate) fn split_frontmatter(source: &str) -> (Option<&str>, &str) {
     let source = strip_bom(source);
     let Some(rest) = source.strip_prefix("---") else {
         return (None, source);
