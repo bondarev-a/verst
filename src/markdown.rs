@@ -509,8 +509,8 @@ pub fn render_html(
   code {{ font-family: monospace; }}
   {missing_css}
   img {{ max-width: 100%; }}
-  [id^="twl"] {{ display: inline-block; width: 0; height: 1em; vertical-align: top; }}
-  pre [id^="twl"] {{ display: inline; }}
+  [id^="twl"] {{ position: absolute; width: 0; height: 1em; }}
+  pre [id^="twl"] {{ position: static; }}
 </style>
 </head>
 <body>
