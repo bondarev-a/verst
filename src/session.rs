@@ -252,24 +252,29 @@ impl Session {
     }
 
     pub fn load() -> Self {
-        let path = Self::config_path();
-        let text = match fs::read_to_string(&path) {
+        Self::load_from(&Self::config_path())
+    }
+
+    fn load_from(path: &Path) -> Self {
+        // Битый файл не затираем первым же сохранением: откладываем рядом,
+        // чтобы его можно было посмотреть или вернуть.
+        let set_aside = || {
+            let _ = fs::rename(path, path.with_extension("json.bad"));
+            Self::default()
+        };
+        let text = match fs::read_to_string(path) {
             Ok(text) => text,
-            Err(_) => return Self::default(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            // Не UTF-8, нет прав, ошибка диска.
+            Err(_) => return set_aside(),
         };
         // Метаданные здесь не читаем. Ошибка stat до окна стирала открытые
         // файлы или держала старт, пока диск не ответит. Пропавшие пути
         // снимает отдельный проход уже после показа окна.
         match Self::from_json(&text) {
             Some(session) => session,
-            None => {
-                // Битый файл не затираем первым же сохранением: откладываем
-                // рядом, чтобы его можно было посмотреть или вернуть.
-                if !text.trim().is_empty() {
-                    let _ = fs::rename(&path, path.with_extension("json.bad"));
-                }
-                Self::default()
-            }
+            None if text.trim().is_empty() => Self::default(),
+            None => set_aside(),
         }
     }
 
@@ -370,6 +375,7 @@ impl Session {
         self.window_width = self.window_width.clamp(MIN_WINDOW_WIDTH, 8000);
         self.window_height = self.window_height.clamp(MIN_WINDOW_HEIGHT, 8000);
         dedupe_carets(&mut self.carets);
+        trim_carets(&mut self.carets);
         for path in self.pane_paths.clone().into_iter().flatten() {
             if !self.open_files.iter().any(|open| open == &path) {
                 self.open_files.push(path);
@@ -405,110 +411,105 @@ impl Session {
         }
     }
 
-    pub fn retain_present(&mut self) {
-        self.pins.retain(|path| present_dir(path));
-        self.open_files.retain(|path| present_file(path));
-        for pane in &mut self.pane_paths {
-            if pane.as_ref().is_some_and(|path| !present_file(path)) {
-                *pane = None;
-            }
-        }
-        self.carets.retain(|place| present_file(&place.path));
-        self.file_modes.retain(|item| present_file(&item.path));
-        self.pinned_files.retain(|path| present_file(path));
-        self.recent_files.retain(|path| present_file(path));
-        if self.active_pin.is_some_and(|i| i >= self.pins.len()) {
-            self.active_pin = if self.pins.is_empty() { None } else { Some(0) };
-        }
+    /// Убрать пространство. Активное остаётся тем же: его номер ищется заново
+    /// по пути. Если убрано само активное, активным становится первое.
+    pub fn remove_pin(&mut self, path: &Path) {
+        let active = self.active_pin_path().map(Path::to_path_buf);
+        self.pins.retain(|pin| pin != path);
+        self.active_pin = active.and_then(|active| {
+            let same = self.pins.iter().position(|pin| *pin == active);
+            same.or((!self.pins.is_empty()).then_some(0))
+        });
     }
 
-    /// Пути, которые точно пропали. Ошибка чтения метаданных сюда не попадает:
-    /// нет прав или диск не ответил — файл остаётся в сессии.
-    pub fn sweep_missing(&self) -> SessionSweep {
-        let mut kept = self.clone();
-        kept.retain_present();
-        let pins = self
-            .pins
+    /// Какие открытые файлы закрыть, чтобы уложиться в `open_limit`: сначала
+    /// давно не открывавшиеся. Файлы на панелях и из `keep` не закрываются,
+    /// даже если лимит из-за них превышен.
+    pub fn surplus_open(&self, keep: &[PathBuf]) -> Vec<PathBuf> {
+        let extra = self
+            .open_files
+            .len()
+            .saturating_sub(self.open_limit as usize);
+        if extra == 0 {
+            return Vec::new();
+        }
+        let mut closable: Vec<&PathBuf> = self
+            .open_files
             .iter()
-            .filter(|path| !kept.pins.iter().any(|item| item == *path))
-            .cloned()
+            .filter(|open| {
+                !keep.contains(open) && !self.pane_paths.iter().flatten().any(|pane| pane == *open)
+            })
             .collect();
+        // Недавние идут от новых к старым; файла нет в списке — он самый давний.
+        // Сортировка устойчивая: при равенстве раньше закрывается открытый раньше.
+        closable.sort_by_key(|open| {
+            let age = self.recent_files.iter().position(|recent| recent == *open);
+            std::cmp::Reverse(age.unwrap_or(usize::MAX))
+        });
+        closable.into_iter().take(extra).cloned().collect()
+    }
+
+    /// Файлы, которых точно больше нет. Пространства и закреплённые файлы
+    /// сюда не попадают никогда: их убирает только пользователь.
+    pub fn sweep_missing(&self) -> SessionSweep {
+        let paths = self
+            .open_files
+            .iter()
+            .chain(&self.recent_files)
+            .chain(self.pane_paths.iter().flatten())
+            .chain(self.carets.iter().map(|place| &place.path))
+            .chain(self.file_modes.iter().map(|item| &item.path));
+        let mut seen = std::collections::HashSet::new();
         let mut files = Vec::new();
-        let mut consider = |path: &Path| {
-            if files.iter().any(|item| item == path) {
-                return;
+        for path in paths {
+            if seen.insert(path) && !self.pinned_files.contains(path) && file_is_gone(path) {
+                files.push(path.clone());
             }
-            let still = kept.open_files.iter().any(|item| item == path)
-                || kept.pinned_files.iter().any(|item| item == path)
-                || kept.recent_files.iter().any(|item| item == path)
-                || kept.pane_paths.iter().flatten().any(|item| item == path)
-                || kept.carets.iter().any(|place| place.path == path)
-                || kept.file_modes.iter().any(|item| item.path == path);
-            if !still {
-                files.push(path.to_path_buf());
-            }
-        };
-        for path in &self.open_files {
-            consider(path);
         }
-        for path in &self.pinned_files {
-            consider(path);
+        SessionSweep {
+            pins: Vec::new(),
+            files,
         }
-        for path in &self.recent_files {
-            consider(path);
-        }
-        for path in self.pane_paths.iter().flatten() {
-            consider(path);
-        }
-        for place in &self.carets {
-            consider(&place.path);
-        }
-        for item in &self.file_modes {
-            consider(&item.path);
-        }
-        SessionSweep { pins, files }
     }
 }
 
 /// Пути сессии, которых больше нет на диске.
 #[derive(Debug, Clone, Default)]
 pub struct SessionSweep {
+    /// Всегда пусто: пространства сами не забываются.
     pub pins: Vec<PathBuf>,
     pub files: Vec<PathBuf>,
 }
 
-/// Файл остаётся, если его метаданные не прочитались. Снимаем только когда
-/// пути точно нет: так обновление и сетевой диск не обнуляют список.
-fn present_file(path: &Path) -> bool {
-    match fs::metadata(path) {
-        Ok(meta) => meta.is_file(),
-        Err(error) if path_is_gone(&error) => false,
-        Err(_) => true,
-    }
-}
-
-fn present_dir(path: &Path) -> bool {
-    match fs::metadata(path) {
+/// Файла точно нет, а каталог, где он лежал, на месте и не пуст. Пропавший
+/// или пустой каталог — скорее неподключённый диск или общая папка, ошибка
+/// чтения — нет прав или диск не ответил: такой файл забывать рано.
+fn file_is_gone(path: &Path) -> bool {
+    // Сама ссылка, а не её цель: цель может быть на неподключённом диске.
+    let gone = match fs::symlink_metadata(path) {
         Ok(meta) => meta.is_dir(),
-        Err(error) if path_is_gone(&error) => false,
-        Err(_) => true,
-    }
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    };
+    let folder_has_files = || {
+        path.parent()
+            .and_then(|parent| fs::read_dir(parent).ok())
+            .is_some_and(|mut entries| entries.next().is_some())
+    };
+    gone && folder_has_files()
 }
 
-fn path_is_gone(error: &std::io::Error) -> bool {
-    matches!(
-        error.kind(),
-        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-    )
-}
+const CARET_CAP: usize = 200;
 
-/// Курсор файла обновляется на месте. Новый путь дописывается в конец.
+/// Место курсора в файле. Свежее идёт последним, старые сверх предела уходят.
 pub fn remember_caret(carets: &mut Vec<CaretPlace>, place: CaretPlace) {
-    if let Some(slot) = carets.iter_mut().find(|item| item.path == place.path) {
-        *slot = place;
-        return;
-    }
+    carets.retain(|item| item.path != place.path);
     carets.push(place);
+    trim_carets(carets);
+}
+
+fn trim_carets(carets: &mut Vec<CaretPlace>) {
+    let extra = carets.len().saturating_sub(CARET_CAP);
+    carets.drain(..extra);
 }
 
 /// Новый файл дописывается в конец. Уже открытый остаётся на своём месте.
@@ -519,18 +520,8 @@ pub fn remember_open(open_files: &mut Vec<PathBuf>, path: PathBuf) {
 }
 
 fn trim_open_files(session: &mut Session) {
-    let limit = session.open_limit as usize;
-    let panes: Vec<PathBuf> = session.pane_paths.iter().flatten().cloned().collect();
-    while session.open_files.len() > limit {
-        let Some(index) = session
-            .open_files
-            .iter()
-            .position(|open| !panes.iter().any(|pane| pane == open))
-        else {
-            break;
-        };
-        session.open_files.remove(index);
-    }
+    let extra = session.surplus_open(&[]);
+    session.open_files.retain(|open| !extra.contains(open));
 }
 
 fn dedupe_file_modes(modes: &mut Vec<FileMode>) {
@@ -728,9 +719,34 @@ mod tests {
                 column: 3,
             },
         );
-        assert_eq!(carets[0].line, 9);
-        assert_eq!(carets[0].column, 3);
-        assert_eq!(carets[1].path, PathBuf::from("/b"));
+        assert_eq!(carets.len(), 2);
+        assert_eq!(carets[0].path, PathBuf::from("/b"));
+        assert_eq!((carets[1].line, carets[1].column), (9, 3));
+        // Хранятся двести последних; `/a` обновлялся недавно и остаётся.
+        for index in 0..199 {
+            let path = PathBuf::from(format!("/n{index}"));
+            remember_caret(
+                &mut carets,
+                CaretPlace {
+                    path,
+                    line: 0,
+                    column: 0,
+                },
+            );
+        }
+        assert_eq!(carets.len(), 200);
+        assert_eq!(carets[0].path, PathBuf::from("/a"));
+        let mut session = Session::default();
+        session.carets = (0..500)
+            .map(|index| CaretPlace {
+                path: PathBuf::from(format!("/n{index}")),
+                line: 0,
+                column: 0,
+            })
+            .collect();
+        session.normalize();
+        assert_eq!(session.carets.len(), 200);
+        assert_eq!(session.carets[199].path, PathBuf::from("/n499"));
     }
 
     #[test]
@@ -826,25 +842,95 @@ mod tests {
         let mut perms = fs::metadata(&blocked).unwrap().permissions();
         perms.set_mode(0o000);
         fs::set_permissions(&blocked, perms.clone()).unwrap();
-        let unreadable = fs::metadata(&hidden).is_err();
         let sweep = session.sweep_missing();
-        session.retain_present();
         perms.set_mode(0o755);
         fs::set_permissions(&blocked, perms).unwrap();
-        assert!(session.pins.contains(&dir));
-        assert!(session.open_files.contains(&live));
-        assert!(!session.open_files.iter().any(|path| path == &missing));
-        assert!(!session.recent_files.iter().any(|path| path == &missing));
-        assert!(session.carets.iter().all(|place| place.path != missing));
-        assert!(sweep.files.iter().any(|path| path == &missing));
-        if unreadable {
-            assert!(
-                session.open_files.contains(&hidden),
-                "ошибка метаданных не снимает открытый файл"
-            );
-            assert_eq!(session.pane_paths[0].as_ref(), Some(&hidden));
-            assert!(session.file_modes.iter().any(|item| item.path == hidden));
-            assert!(sweep.files.iter().all(|path| path != &hidden));
+        // Без прав на каталог файл не прочитать, но он не пропал.
+        assert_eq!(sweep.files, vec![missing]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unmounted_folder_is_not_forgotten() {
+        let dir = std::env::temp_dir().join(format!("verst_mount_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        // Пустая точка монтирования и каталог, которого без диска нет вовсе.
+        let mount = dir.join("общая");
+        fs::create_dir_all(&mount).unwrap();
+        fs::write(dir.join("рядом.md"), "текст").unwrap();
+        let in_mount = mount.join("план.md");
+        let deeper = mount.join("проект/план.md");
+        let gone = dir.join("удалён.md");
+        let pinned = dir.join("закреплён.md");
+        let link = dir.join("ссылка.md");
+        std::os::unix::fs::symlink(&in_mount, &link).unwrap();
+        let mut session = Session::default();
+        session.pins = vec![mount.join("проект"), dir.join("нет")];
+        session.active_pin = Some(1);
+        session.pinned_files = vec![in_mount.clone(), pinned.clone()];
+        session.open_files = vec![in_mount, deeper, link, gone.clone()];
+        session.recent_files = vec![gone.clone(), pinned];
+        let sweep = session.sweep_missing();
+        assert!(sweep.pins.is_empty());
+        assert_eq!(sweep.files, vec![gone]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn removed_pin_leaves_the_active_one() {
+        let mut session = Session::default();
+        session.pins = ["/a", "/b", "/c"].map(PathBuf::from).to_vec();
+        session.active_pin = Some(1);
+        session.remove_pin(Path::new("/a"));
+        assert_eq!(session.active_pin_path(), Some(Path::new("/b")));
+        session.remove_pin(Path::new("/нет"));
+        assert_eq!(session.active_pin_path(), Some(Path::new("/b")));
+        session.remove_pin(Path::new("/b"));
+        assert_eq!(session.active_pin_path(), Some(Path::new("/c")));
+        session.remove_pin(Path::new("/c"));
+        assert_eq!(session.active_pin, None);
+    }
+
+    #[test]
+    fn surplus_closes_the_longest_unused() {
+        let paths = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let mut session = Session::default();
+        session.open_files = paths(&["/a", "/b", "/c", "/d", "/e"]);
+        session.recent_files = paths(&["/a", "/d", "/b", "/e"]);
+        session.open_limit = 5;
+        assert!(session.surplus_open(&[]).is_empty());
+        session.open_limit = 2;
+        assert_eq!(session.surplus_open(&[]), paths(&["/c", "/e", "/b"]));
+        assert_eq!(
+            session.surplus_open(&paths(&["/e"])),
+            paths(&["/c", "/b", "/d"])
+        );
+        session.pane_paths[0] = Some(PathBuf::from("/c"));
+        session.open_limit = 0;
+        assert_eq!(
+            session.surplus_open(&paths(&["/e"])),
+            paths(&["/b", "/d", "/a"])
+        );
+        // При загрузке сессии лишние убираются по тому же правилу.
+        session.open_limit = 3;
+        session.normalize();
+        assert_eq!(session.open_files, paths(&["/a", "/c", "/d"]));
+    }
+
+    #[test]
+    fn unreadable_session_is_set_aside() {
+        let dir = std::env::temp_dir().join(format!("verst_bad_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.json");
+        let bad = dir.join("session.json.bad");
+        assert_eq!(Session::load_from(&path), Session::default());
+        assert!(!bad.exists());
+        for text in [&b"{\"theme\":\"\xcf\xf0\"}"[..], b"{\"theme\":"] {
+            fs::write(&path, text).unwrap();
+            assert_eq!(Session::load_from(&path), Session::default());
+            assert!(!path.exists());
+            assert_eq!(fs::read(&bad).unwrap(), text);
         }
         let _ = fs::remove_dir_all(&dir);
     }
