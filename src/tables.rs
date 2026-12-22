@@ -215,7 +215,8 @@ fn read_line(source: &str, bol: usize, from: usize) -> Line {
         end,
         text: source[start..end].to_string(),
     };
-    for at in cell_at..text_end {
+    let first = cell_at;
+    for at in first..text_end {
         // Как в GFM: `|` экранирует черта прямо перед ней, даже в `\\|`.
         if bytes[at] == b'|' && !(at > start && bytes[at - 1] == b'\\') {
             cells.push(cell(cell_at, at));
