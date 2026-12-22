@@ -109,20 +109,9 @@ impl Ctx {
     }
 
     pub(super) fn enforce_open_limit(&self) {
-        let extra = {
-            let state = self.state.borrow();
-            let limit = state.session.open_limit as usize;
-            let panes: Vec<PathBuf> = state.session.pane_paths.iter().flatten().cloned().collect();
-            let overflow = state.session.open_files.len().saturating_sub(limit);
-            state
-                .session
-                .open_files
-                .iter()
-                .filter(|open| !panes.iter().any(|pane| pane == *open))
-                .take(overflow)
-                .cloned()
-                .collect::<Vec<_>>()
-        };
+        // Закрываются давно не открывавшиеся, а не открытые раньше всех.
+        let keep: Vec<PathBuf> = self.focused_path().into_iter().collect();
+        let extra = self.state.borrow().session.surplus_open(&keep);
         for path in extra {
             self.close_file(&path);
         }
@@ -150,6 +139,17 @@ impl Ctx {
             return false;
         }
         self.drop_render_for_path(path);
+        // Место курсора остаётся в сессии: файл, закрытый по лимиту, потом
+        // откроется там же.
+        for pane in 0..2 {
+            if self.widgets.views[pane].buffer().upcast_ref::<glib::Object>()
+                == self.widgets.empty_buffer.upcast_ref::<glib::Object>()
+            {
+                continue;
+            }
+            self.stash_pane_caret(pane);
+        }
+        let mut was_shown = false;
         for pane in 0..2 {
             let shows = self
                 .state
@@ -160,13 +160,13 @@ impl Ctx {
                 .cloned()
                 .flatten();
             if shows.as_deref() == Some(path) {
+                was_shown = true;
                 self.widgets.views[pane].set_buffer(Some(&self.widgets.empty_buffer));
             }
         }
         {
             let mut state = self.state.borrow_mut();
             state.session.open_files.retain(|open| open != path);
-            state.session.carets.retain(|place| place.path != path);
             for pane in &mut state.session.pane_paths {
                 if pane.as_ref().is_some_and(|open| open == path) {
                     *pane = None;
@@ -178,7 +178,10 @@ impl Ctx {
             state.buffers.remove(path);
         }
         self.refresh_open_list();
-        self.follow_focus();
+        // Файл, закрытый по лимиту, на экране не был: переключать нечего.
+        if was_shown {
+            self.follow_focus();
+        }
         self.save_session();
         true
     }
@@ -561,6 +564,7 @@ impl Ctx {
             Some(entry) => entry.gone = true,
             None => return,
         }
+        self.index_file_gone(path);
         self.set_status(&format!(
             "Файл удалён на диске: {}. Текст остался в окне; Ctrl+S запишет его снова.",
             path.display()

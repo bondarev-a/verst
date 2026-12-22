@@ -610,7 +610,10 @@ pub(super) fn folder_columns(directory: &gtk4::DirectoryList) -> gtk4::ColumnVie
     view.set_enable_rubberband(true);
     view.set_vexpand(true);
     view.set_hexpand(true);
-    view.append_column(&name_column());
+    let name = name_column();
+    view.append_column(&name);
+    // Без этого список шёл в порядке чтения диска.
+    view.sort_by_column(Some(&name), gtk4::SortType::Ascending);
     view.append_column(&text_column(
         "Изменён",
         gtk4::Align::Start,
@@ -1066,6 +1069,14 @@ pub(super) fn path_of_row_widget(widget: &gtk4::Widget) -> Option<PathBuf> {
     file.path()
 }
 
+/// Закрытое меню: кнопки внутри держат само меню, и без разрыва этой связи
+/// каждое открытое меню оставалось в памяти.
+pub(super) fn release_menu(popover: &gtk4::Popover) {
+    popover.unparent();
+    let popover = popover.clone();
+    glib::idle_add_local_once(move || popover.set_child(None::<&gtk4::Widget>));
+}
+
 pub(super) fn show_tree_menu(
     anchor: &gtk4::Widget,
     x: f64,
@@ -1197,13 +1208,19 @@ pub(super) fn show_tree_menu(
     });
     menu.append(&workspace);
     popover.set_child(Some(&menu));
-    popover.connect_closed(|popover| {
-        popover.unparent();
-    });
+    popover.connect_closed(release_menu);
     popover.popup();
 }
 
 pub(super) const REVEAL_TRIES: u8 = 40;
+
+/// Пока каталог читается (сетевая папка), ждём дольше: до 20 секунд.
+const REVEAL_LOADING_TRIES: u16 = 400;
+
+thread_local! {
+    /// Номер последнего запроса «показать в дереве»: прежние останавливаются.
+    static REVEAL_LAST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 pub(super) enum Scan {
     Pending,
@@ -1216,7 +1233,8 @@ pub(super) struct Reveal {
     names: Vec<OsString>,
     index: usize,
     parent: Option<gtk4::TreeListRow>,
-    attempts: u8,
+    attempts: u16,
+    ticket: u64,
     target: PathBuf,
     notice: Rc<dyn Fn(String)>,
 }
@@ -1243,7 +1261,12 @@ pub(super) fn reveal_in_tree(
         notice("Это корень дерева".to_string());
         return;
     }
+    let ticket = REVEAL_LAST.with(|last| {
+        last.set(last.get() + 1);
+        last.get()
+    });
     Reveal {
+        ticket,
         list,
         names,
         index: 0,
@@ -1261,6 +1284,9 @@ impl Reveal {
     }
 
     fn step(mut self) {
+        if REVEAL_LAST.with(|last| last.get()) != self.ticket {
+            return;
+        }
         let wanted = self.names[self.index].clone();
         match self.scan(wanted.as_os_str()) {
             Scan::Pending => self.retry(),
@@ -1287,7 +1313,7 @@ impl Reveal {
 
     fn retry(mut self) {
         self.attempts += 1;
-        if self.attempts > REVEAL_TRIES {
+        if self.attempts > REVEAL_LOADING_TRIES {
             (self.notice)("Не удалось раскрыть каталог".to_string());
             return;
         }

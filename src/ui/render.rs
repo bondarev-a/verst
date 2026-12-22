@@ -1238,9 +1238,7 @@ impl Ctx {
             Box::new(move || ctx.table_delete_column(path_c.clone(), table, row, col)),
         );
         popover.set_child(Some(&menu));
-        popover.connect_closed(|popover| {
-            popover.unparent();
-        });
+        popover.connect_closed(super::support::release_menu);
         popover.popup();
     }
 

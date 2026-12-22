@@ -467,7 +467,7 @@ impl Ctx {
         self.widgets.ask_answer_scroll.set_visible(false);
         self.widgets.ask_replace.set_visible(false);
         self.widgets.ask_insert.set_visible(false);
-        *self.widgets.ask_pending.borrow_mut() = Some(PendingAsk {
+        let mut pending = Some(PendingAsk {
             question: question.clone(),
             selection: text.clone(),
         });
@@ -479,7 +479,9 @@ impl Ctx {
         gtk4::glib::timeout_add_local(Duration::from_millis(80), move || {
             match receiver.try_recv() {
                 Ok(result) => {
-                    ctx.finish_ask(generation, result);
+                    if let Some(pending) = pending.take() {
+                        ctx.finish_ask(generation, pending, result);
+                    }
                     gtk4::glib::ControlFlow::Break
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => gtk4::glib::ControlFlow::Break,
@@ -488,26 +490,45 @@ impl Ctx {
         });
     }
 
-    fn finish_ask(&self, generation: u64, result: Result<String, String>) {
+    fn finish_ask(
+        &self,
+        generation: u64,
+        pending: PendingAsk,
+        result: Result<inference::Reply, String>,
+    ) {
+        // Окошко закрыли, не дождавшись: ответ всё равно идёт в журнал.
+        if let Ok(reply) = &result {
+            inference::remember_exchange(inference::Exchange {
+                question: pending.question,
+                selection: pending.selection,
+                answer: if reply.cut {
+                    format!("{}\n\n[ответ обрезан по длине]", reply.text)
+                } else {
+                    reply.text.clone()
+                },
+            });
+            self.fill_ask_log();
+        }
         if self.widgets.ask_gen.get() != generation {
+            if result.is_ok() {
+                self.set_status("Ответ AI пришёл: он в журнале запросов");
+            }
             return;
         }
         self.set_ask_waiting(false);
         self.clear_ask_note();
         match result {
-            Ok(text) => {
-                if let Some(pending) = self.widgets.ask_pending.borrow_mut().take() {
-                    inference::remember_exchange(inference::Exchange {
-                        question: pending.question,
-                        selection: pending.selection,
-                        answer: text.clone(),
-                    });
-                    self.fill_ask_log();
-                }
+            Ok(inference::Reply { text, cut }) => {
                 self.widgets.ask_answer.set_text(&text);
                 self.widgets.ask_answer_scroll.set_visible(true);
-                self.widgets.ask_replace.set_visible(true);
+                // Обрезанным ответом нельзя заменить текст: хвост пропал бы.
+                self.widgets.ask_replace.set_visible(!cut);
                 self.widgets.ask_insert.set_visible(true);
+                if cut {
+                    self.show_ask_error(
+                        "Ответ обрезан по длине. Его можно добавить ниже, но не заменить им текст.",
+                    );
+                }
             }
             Err(err) => self.show_ask_error(&err),
         }

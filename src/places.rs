@@ -47,6 +47,41 @@ impl NavHistory {
         Some(dest)
     }
 
+    /// Уточнить строку последнего оставленного места: в просмотре её
+    /// сообщает страница, и чуть позже самого перехода.
+    pub fn refine_line(&mut self, in_forward: bool, at: &std::path::Path, seen: u32) {
+        let stack = if in_forward {
+            &mut self.forward
+        } else {
+            &mut self.back
+        };
+        if let Some(NavPlace::File {
+            path,
+            line,
+            preview: true,
+        }) = stack.last_mut()
+        {
+            if path == at {
+                *line = seen;
+            }
+        }
+    }
+
+    /// Убрать с верха стопки места, которых больше нет.
+    pub fn skip_missing(&mut self, backward: bool, exists: impl Fn(&std::path::Path) -> bool) {
+        let stack = if backward {
+            &mut self.back
+        } else {
+            &mut self.forward
+        };
+        while let Some(NavPlace::File { path, .. } | NavPlace::Folder { path }) = stack.last() {
+            if exists(path) {
+                break;
+            }
+            stack.pop();
+        }
+    }
+
     /// Файл перенесён или переименован: «Назад» и «Вперёд» ведут на новый путь.
     pub fn retarget(&mut self, from: &std::path::Path, to: &std::path::Path) {
         for place in self.back.iter_mut().chain(self.forward.iter_mut()) {

@@ -307,6 +307,7 @@ pub(super) struct State {
     /// JavaScript, разрешённый текущей странице предпросмотра (только PDF).
     preview_js: bool,
     /// Флаг остановки текущего поиска по пространству.
+    index_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     search_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Строка, к которой прокрутить предпросмотр, когда страница загрузится
     /// (переход по ссылке на раздел в режиме «Просмотр»).
@@ -1244,6 +1245,7 @@ impl Ctx {
                 side_shown: Default::default(),
                 preview_expect: None,
                 preview_js: false,
+                index_stop: None,
                 search_stop: None,
                 preview_jump: None,
                 preview_page: None,
@@ -2089,6 +2091,11 @@ impl Ctx {
             .graph
             .connect_resize(move |_, _, _| ctx.relayout_graph());
         let ctx = self.clone();
+        self.widgets.graph.connect_map(move |_| {
+            let ctx = ctx.clone();
+            glib::idle_add_local_once(move || ctx.relayout_graph());
+        });
+        let ctx = self.clone();
         let click = gtk4::GestureClick::new();
         click.connect_released(move |_, _, x, y| {
             let path = ctx
@@ -2582,23 +2589,10 @@ impl Ctx {
             let drop_file = |path: &Path| {
                 gone.files.iter().any(|item| item == path) && !open.iter().any(|item| item == path)
             };
-            state
-                .session
-                .pins
-                .retain(|path| !gone.pins.iter().any(|item| item == path));
-            if state
-                .session
-                .active_pin
-                .is_some_and(|index| index >= state.session.pins.len())
-            {
-                state.session.active_pin = if state.session.pins.is_empty() {
-                    None
-                } else {
-                    Some(0)
-                };
+            for pin in &gone.pins {
+                state.session.remove_pin(pin);
             }
             state.session.open_files.retain(|path| !drop_file(path));
-            state.session.pinned_files.retain(|path| !drop_file(path));
             state.session.recent_files.retain(|path| !drop_file(path));
             state.session.carets.retain(|place| !drop_file(&place.path));
             state
@@ -2663,6 +2657,11 @@ impl Ctx {
         if self.state.borrow().session.pins.get(index).is_none() {
             return;
         }
+        // То же пространство: перечитывать его целиком незачем.
+        let known = {
+            let state = self.state.borrow();
+            state.session.active_pin == Some(index) && !state.index.files.is_empty()
+        };
         self.state.borrow_mut().session.active_pin = Some(index);
         let name = self
             .state
@@ -2676,7 +2675,10 @@ impl Ctx {
             })
             .unwrap_or_else(|| "каталог".to_string());
         self.rebuild_pins();
-        self.reindex();
+        if !known {
+            self.reindex();
+            self.restart_search();
+        }
         self.open_space_tree();
         self.save_session();
         self.set_status(&format!(
@@ -2746,18 +2748,8 @@ impl Ctx {
             if index >= state.session.pins.len() {
                 return;
             }
-            state.session.pins.remove(index);
-            state.session.active_pin = match state.session.active_pin {
-                Some(active) if active == index => {
-                    if state.session.pins.is_empty() {
-                        None
-                    } else {
-                        Some(0)
-                    }
-                }
-                Some(active) if active > index => Some(active - 1),
-                other => other,
-            };
+            let path = state.session.pins[index].clone();
+            state.session.remove_pin(&path);
         }
         self.rebuild_pins();
         self.show_space_list();
@@ -2787,6 +2779,8 @@ impl Ctx {
         }
         // Сетки таблиц второй панели строятся только при разделённом окне.
         self.rebuild_render();
+        // Заголовок, оглавление и ссылки могли остаться от второй панели.
+        self.follow_focus();
         self.save_session();
         self.set_status(if split {
             "Вторая панель открыта"
@@ -2876,9 +2870,64 @@ impl Ctx {
             }
             self.refresh_side_panels();
         }
+        if let Some(path) = &path {
+            self.index_file_seen(path);
+        }
         self.refresh_open_list();
         self.apply_view_mode();
         self.update_pin_button();
+    }
+
+    /// Открыт файл, которого индекс ещё не знает: создан здесь или другой
+    /// программой после обхода. Раньше ссылки на него не работали до
+    /// перезапуска.
+    fn index_file_seen(&self, path: &Path) {
+        let fresh = {
+            let state = self.state.borrow();
+            !state.loading
+                && is_markdown(path)
+                && !state.index.truncated
+                && !state.index.files.is_empty()
+                && state
+                    .session
+                    .active_pin_path()
+                    .is_some_and(|pin| index::is_within(pin, path))
+                && state.index.files.binary_search(&path.to_path_buf()).is_err()
+        };
+        if !fresh || !path.is_file() {
+            return;
+        }
+        {
+            let mut state = self.state.borrow_mut();
+            state.index.add_file(path.to_path_buf());
+            state.links_gen += 1;
+        }
+        self.refresh_side_panels();
+    }
+
+    pub(super) fn index_file_gone(&self, path: &Path) {
+        let known = {
+            let state = self.state.borrow();
+            state.index.files.binary_search(&path.to_path_buf()).is_ok()
+        };
+        if !known {
+            return;
+        }
+        {
+            let mut state = self.state.borrow_mut();
+            state.index.remove_file(path);
+            state.links_gen += 1;
+        }
+        self.refresh_side_panels();
+    }
+
+    /// Сменилось пространство: прежние находки относятся к другому каталогу.
+    fn restart_search(&self) {
+        clear_list(&self.widgets.search_list);
+        self.state.borrow_mut().search_hits.clear();
+        if !self.widgets.search_entry.text().is_empty() {
+            self.schedule_search();
+        }
     }
 
     fn toggle_view_mode(&self) {
@@ -3187,6 +3236,11 @@ impl Ctx {
                 .set_tooltip_text(Some("Вернуться к файлу"));
             return;
         }
+        // Просмотренная папка больше не нужна: её список держал память и
+        // продолжал следить за каталогом.
+        if self.widgets.folder_dir.file().is_some() {
+            self.widgets.folder_dir.set_file(None::<&gio::File>);
+        }
         let path = self.focused_path();
         if path.as_deref().is_some_and(kind::is_view_only) {
             let page = match path.as_deref().map(kind::shown) {
@@ -3283,9 +3337,7 @@ impl Ctx {
         });
         menu.append(&contents);
         popover.set_child(Some(&menu));
-        popover.connect_closed(|popover| {
-            popover.unparent();
-        });
+        popover.connect_closed(support::release_menu);
         popover.popup();
     }
 
@@ -3447,10 +3499,7 @@ impl Ctx {
             self.set_status("Файл ещё не прочитан");
             return;
         };
-        let (pin, files) = {
-            let state = self.state.borrow();
-            (self.pin_path(), state.index.files.clone())
-        };
+        let (pin, files) = self.wiki_scope(&path, &text);
         let html = print_page(&markdown::render_html(
             &text,
             &path,
@@ -3679,10 +3728,7 @@ impl Ctx {
         let Some(text) = self.buffer_text(&path) else {
             return;
         };
-        let (pin, files) = {
-            let state = self.state.borrow();
-            (self.pin_path(), state.index.files.clone())
-        };
+        let (pin, files) = self.wiki_scope(&path, &text);
         let html = markdown::render_html(
             &text,
             &path,
@@ -3927,6 +3973,29 @@ impl Ctx {
         )
     }
 
+    /// Каталог и файлы, внутри которых ищутся вики-ссылки файла `path`: у файла
+    /// из другого запиненного пространства они свои.
+    fn wiki_scope(&self, path: &Path, text: &str) -> (Option<PathBuf>, Vec<PathBuf>) {
+        let Some(active) = self.pin_path() else {
+            return (None, Vec::new());
+        };
+        let state = self.state.borrow();
+        let scope = index::link_scope(path, &active, &state.session.pins).to_path_buf();
+        let files = if scope == active {
+            state.index.files.clone()
+        } else if text.contains("[[") {
+            let known = state
+                .scope_graph
+                .as_ref()
+                .filter(|(root, _)| root == &scope)
+                .map(|(_, graph)| graph.files.clone());
+            known.unwrap_or_else(|| index::markdown_in(&scope))
+        } else {
+            Vec::new()
+        };
+        (Some(scope), files)
+    }
+
     /// Каждая ссылка проверяется на диске (stat), поэтому результат кешируется.
     fn outgoing_of_note_uncached(&self, path: &Path) -> Vec<PathBuf> {
         let Some(active) = self.pin_path() else {
@@ -4161,6 +4230,12 @@ impl Ctx {
             self.widgets.incoming_fold.set_visible(false);
             self.widgets.outgoing_fold.set_visible(false);
             self.widgets.link_caption.set_text(&format!("Тег #{tag}"));
+            let files = self.state.borrow().index.files_with_tag(&tag).to_vec();
+            // Список не перестраивается на каждой паузе в наборе.
+            if !self.side_changed("tag_files", SideContent::Links(files.clone(), tag.clone())) {
+                self.state.borrow_mut().backlinks = files;
+                return;
+            }
             clear_list(&self.widgets.backlink_list);
             if self.pin_path().is_none() {
                 note_row(
@@ -4170,7 +4245,6 @@ impl Ctx {
                 self.state.borrow_mut().backlinks.clear();
                 return;
             }
-            let files = self.state.borrow().index.files_with_tag(&tag).to_vec();
             if files.is_empty() {
                 note_row(&self.widgets.backlink_list, "Упоминаний нет");
             } else {
@@ -4287,6 +4361,10 @@ impl Ctx {
 
     fn relayout_graph(&self) {
         let _prof = crate::ui::prof::span("relayout_graph");
+        // Скрытый граф не считается: его построит показ панели.
+        if !self.widgets.graph.is_mapped() {
+            return;
+        }
         let width = self.widgets.graph.width().max(280);
         let height = self.widgets.graph.height().max(360);
         let current = self.focused_path();
@@ -4400,9 +4478,18 @@ impl Ctx {
 
     fn reindex(&self) {
         let _prof = crate::ui::prof::span("reindex");
+        // Прежний обход больше не нужен, в том числе когда пространств не осталось.
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if let Some(old) = self.state.borrow_mut().index_stop.replace(stop.clone()) {
+            old.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         let Some(pin) = self.pin_path() else {
-            self.state.borrow_mut().index = index::LinkIndex::default();
-            self.state.borrow_mut().links_gen += 1;
+            {
+                let mut state = self.state.borrow_mut();
+                state.index = index::LinkIndex::default();
+                state.index_gen = state.index_gen.wrapping_add(1);
+                state.links_gen += 1;
+            }
             self.refresh_links();
             return;
         };
@@ -4416,18 +4503,25 @@ impl Ctx {
         self.set_status("Строится индекс пространства");
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = sender.send(index::build_index(&pin));
+            let reachable = pin.is_dir();
+            if let Some(built) = index::build_index_until(&pin, &stop) {
+                let _ = sender.send((built, reachable));
+            }
         });
         let ctx = self.clone();
         glib::timeout_add_local(Duration::from_millis(150), move || {
             match receiver.try_recv() {
-                Ok(built) => {
+                Ok((built, reachable)) => {
                     if ctx.state.borrow().index_gen == gen {
                         let truncated = built.truncated;
                         ctx.state.borrow_mut().index = built;
                         ctx.state.borrow_mut().links_gen += 1;
                         ctx.refresh_links();
-                        if truncated {
+                        if !reachable {
+                            ctx.set_status(
+                                "Каталог пространства недоступен. Подключите его и выберите пространство снова",
+                            );
+                        } else if truncated {
                             ctx.set_status("Индекс обрезан: слишком много Markdown-файлов");
                         } else {
                             if text_workspace::sandbox::disabled() {
@@ -4482,7 +4576,7 @@ impl Ctx {
         if let Some(rest) = uri.strip_prefix("twmissing:") {
             decision.ignore();
             let name = markdown::decode_path(rest).unwrap_or_else(|| rest.to_string());
-            self.set_status(&format!("Файл «{name}» не найден в пространстве"));
+            self.look_again(&name);
             return true;
         }
         if uri.starts_with("http:") || uri.starts_with("https:") || uri.starts_with("file:") {
@@ -4517,16 +4611,46 @@ impl Ctx {
             }
             return;
         }
-        let Some(pin) = self.pin_path() else {
+        let here = self.focused_path().unwrap_or_default();
+        let (Some(pin), files) = self.wiki_scope(&here, "[[") else {
+            self.set_status("Вики-ссылки работают внутри запиненного пространства");
             return;
         };
-        let files = self.state.borrow().index.files.clone();
         let matches = markdown::resolve_wiki(name, &pin, &files);
         match matches.as_slice() {
             [only] => self.go(only.clone(), line_in(only)),
-            [] => self.set_status(&format!("Файл «{name}» не найден в пространстве")),
+            [] => self.look_again(name),
             many => self.show_pick(name, many),
         }
+    }
+
+    /// Файл мог появиться после обхода: проверить диск ещё раз, в фоне.
+    fn look_again(&self, name: &str) {
+        self.set_status(&format!("Файл «{name}» не найден в пространстве"));
+        let here = self.focused_path().unwrap_or_default();
+        let Some(active) = self.pin_path() else {
+            return;
+        };
+        let scope = {
+            let state = self.state.borrow();
+            index::link_scope(&here, &active, &state.session.pins).to_path_buf()
+        };
+        let name = name.to_string();
+        let ctx = self.clone();
+        glib::spawn_future_local(async move {
+            let (root, wanted) = (scope.clone(), name.clone());
+            let found = gio::spawn_blocking(move || {
+                markdown::resolve_wiki(&wanted, &root, &index::markdown_in(&root))
+            })
+            .await
+            .unwrap_or_default();
+            if ctx.focused_path().unwrap_or_default() != here {
+                return;
+            }
+            if let [only] = found.as_slice() {
+                ctx.go(only.clone(), None);
+            }
+        });
     }
 
     fn show_pick(&self, name: &str, matches: &[PathBuf]) {
@@ -4545,19 +4669,46 @@ impl Ctx {
         }
         let ctx = self.clone();
         let paths = matches.to_vec();
-        let dialog_close = dialog.clone();
+        let dialog_close = dialog.downgrade();
         list.connect_row_activated(move |_, row| {
             let index = row.index();
             if let Some(path) = paths.get(index as usize).cloned() {
                 ctx.go(path, None);
-                dialog_close.close();
+                if let Some(dialog) = dialog_close.upgrade() {
+                    dialog.close();
+                }
             }
         });
         dialog.set_child(Some(&scrolled(&list)));
         dialog.present();
     }
 
+    /// Показать панель по команде. Свёрнутая сторона разворачивается: раньше
+    /// команда меню при свёрнутых панелях ничего не показывала.
     fn show_panel(&self, id: &str) {
+        self.select_panel(id);
+        let Some(spec) = seams::panels().iter().find(|panel| panel.id == id) else {
+            return;
+        };
+        let (loading, nav_open, info_open) = {
+            let state = self.state.borrow();
+            (state.loading, state.session.nav_open, state.session.info_open)
+        };
+        if loading {
+            return;
+        }
+        match spec.side {
+            seams::PanelSide::Left if !nav_open => self.expand_nav(),
+            seams::PanelSide::Right if !info_open => self.expand_info(),
+            _ => {}
+        }
+        if id == "search" {
+            self.widgets.search_entry.grab_focus();
+        }
+    }
+
+    /// Выбрать вкладку, не разворачивая свёрнутую сторону.
+    fn select_panel(&self, id: &str) {
         let Some(spec) = seams::panels().iter().find(|panel| panel.id == id) else {
             return;
         };
@@ -4569,9 +4720,6 @@ impl Ctx {
             return;
         };
         notebook.set_current_page(Some(index));
-        if id == "search" {
-            self.widgets.search_entry.grab_focus();
-        }
     }
 
     fn show_find(&self) {
@@ -4724,12 +4872,17 @@ impl Ctx {
         let list = gtk4::ListBox::new();
         list.add_css_class("navigation-sidebar");
         let shown = Rc::new(RefCell::new(Vec::<PathBuf>::new()));
+        // Слабые ссылки: поле держало обработчик, обработчик — поле и окно, и
+        // каждый Ctrl+P оставлял в памяти весь список файлов.
         let refill: Rc<dyn Fn()> = Rc::new({
             let files = files.clone();
-            let list = list.clone();
+            let list = list.downgrade();
             let shown = shown.clone();
-            let entry = entry.clone();
+            let entry = entry.downgrade();
             move || {
+                let (Some(list), Some(entry)) = (list.upgrade(), entry.upgrade()) else {
+                    return;
+                };
                 clear_list(&list);
                 let files = files.borrow();
                 let Some(files) = files.as_ref() else {
@@ -4776,16 +4929,18 @@ impl Ctx {
         });
         let ctx = self.clone();
         let shown_activate = shown.clone();
-        let dialog_activate = dialog.clone();
+        let dialog_activate = dialog.downgrade();
         entry.connect_activate(move |_| {
             let path = shown_activate.borrow().first().cloned();
             if let Some(path) = path {
                 ctx.go(path, None);
-                dialog_activate.close();
+                if let Some(dialog) = dialog_activate.upgrade() {
+                    dialog.close();
+                }
             }
         });
         let ctx = self.clone();
-        let dialog_row = dialog.clone();
+        let dialog_row = dialog.downgrade();
         list.connect_row_activated(move |_, row| {
             let index = row.index();
             if index < 0 {
@@ -4794,7 +4949,9 @@ impl Ctx {
             let path = shown.borrow().get(index as usize).cloned();
             if let Some(path) = path {
                 ctx.go(path, None);
-                dialog_row.close();
+                if let Some(dialog) = dialog_row.upgrade() {
+                    dialog.close();
+                }
             }
         });
         let box_ = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
@@ -4972,7 +5129,14 @@ impl Ctx {
     fn fill_nav_path_value(&self, text: String, tip: Option<String>, overwrite_edit: bool) {
         self.widgets.nav_path.set_visible(true);
         self.widgets.nav_path.set_tooltip_text(tip.as_deref());
-        if !overwrite_edit && self.widgets.nav_path.has_focus() {
+        // Фокус у внутреннего поля, поэтому has_focus() всегда был false, и
+        // набираемый путь затирался.
+        let typing = self
+            .widgets
+            .nav_path
+            .state_flags()
+            .contains(gtk4::StateFlags::FOCUS_WITHIN);
+        if !overwrite_edit && typing {
             return;
         }
         if self.widgets.nav_path.text().as_str() != text {

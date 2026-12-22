@@ -40,7 +40,7 @@ impl Ctx {
             self.set_status(&format!("Не удалось создать заметку: {error}"));
             return false;
         }
-        self.show_panel("notes");
+        self.select_panel("notes");
         self.go(path, None);
         self.refresh_notes();
         self.set_status("Заметка создана. Теги пишутся в тексте: #тема");
@@ -437,6 +437,7 @@ impl Ctx {
         if opened && !self.close_file(path) {
             return;
         }
+        self.index_file_gone(path);
         // В корзину, а не безвозвратно: случайное удаление можно отменить.
         let trashed = gio::File::for_path(path).trash(None::<&gio::Cancellable>);
         if let Err(trash_error) = trashed {

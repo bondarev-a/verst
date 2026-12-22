@@ -57,6 +57,24 @@ impl Ctx {
         })
     }
 
+    /// В просмотре место чтения знает только страница: курсор спрятанного
+    /// редактора остался там, где был до просмотра.
+    fn refine_left_place(&self, in_forward: bool) {
+        if !self.preview_page_shown() {
+            return;
+        }
+        let Some(path) = self.focused_path() else {
+            return;
+        };
+        let ctx = self.clone();
+        self.read_preview_anchor(move |line| {
+            if let Some(line) = line {
+                let mut state = ctx.state.borrow_mut();
+                state.nav.refine_line(in_forward, &path, line);
+            }
+        });
+    }
+
     pub(super) fn update_nav_buttons(&self) {
         let state = self.state.borrow();
         self.widgets.back_button.set_sensitive(state.nav.can_back());
@@ -86,6 +104,12 @@ impl Ctx {
             _ => false,
         };
         if same_spot {
+            // Курсор уже там, но экран могли прокрутить: щелчок по тому же
+            // заголовку или найденной строке должен к ней вернуть.
+            if let Some(line) = line {
+                self.jump_to_line(line as usize);
+                self.reveal_line_in_preview(line, true);
+            }
             return;
         }
         let keep_preview = {
@@ -94,6 +118,7 @@ impl Ctx {
         };
         if let Some(here) = here {
             self.state.borrow_mut().nav.leave(here);
+            self.refine_left_place(false);
         }
         if !same_file {
             self.state.borrow_mut().pending_jump = line;
@@ -130,7 +155,13 @@ impl Ctx {
                 let showing =
                     !self.state.borrow().browsing && self.focused_path().as_ref() == Some(&path);
                 if !showing {
-                    self.open_file(path, true);
+                    self.open_file(path.clone(), true);
+                    // Файл не открылся: строка и режим не должны достаться
+                    // тому, что сейчас на экране.
+                    if self.focused_path().as_ref() != Some(&path) {
+                        self.update_nav_buttons();
+                        return;
+                    }
                 } else {
                     self.state.borrow_mut().browsing = false;
                 }
@@ -144,6 +175,8 @@ impl Ctx {
                     self.state.borrow_mut().session.remember_mode(path, mode);
                 }
                 self.jump_to_line(line as usize);
+                self.stash_pane_caret(self.focused_index());
+                self.reveal_line_in_preview(line, showing);
                 self.apply_view_mode();
                 self.update_nav_buttons();
             }
