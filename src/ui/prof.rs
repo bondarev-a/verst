@@ -270,6 +270,10 @@ enum Step {
     PreviewFrames,
     /// Дописать строку в открытый файл другой программой (файл портится).
     DiskAppend,
+    /// Сохранить открытую заметку в PDF без диалога: куда.
+    PdfExport(std::path::PathBuf),
+    /// Действие при активной ячейке: touch, delete, save, below.
+    CellCheck(String),
     Quit,
 }
 
@@ -400,6 +404,31 @@ fn start_bench(ctx: Ctx) {
                     steps.push(Step::ModeToggle);
                 }
             }
+        }
+    }
+    // VERST_BENCH_EDIT_KEEP="файл@строка": правка снаружи в редакторе.
+    if let Ok(item) = std::env::var("VERST_BENCH_EDIT_KEEP") {
+        if let Some((path, line)) = item.rsplit_once('@') {
+            steps.push(Step::Go(std::path::PathBuf::from(path), 0));
+            steps.push(Step::EditorAt(line.parse().unwrap_or(0)));
+            steps.push(Step::DiskAppend);
+        }
+    }
+    // VERST_BENCH_CELL_CHECK="файл@действие;…"
+    if let Ok(list) = std::env::var("VERST_BENCH_CELL_CHECK") {
+        for item in list.split(';').filter(|i| !i.is_empty()) {
+            if let Some((path, what)) = item.rsplit_once('@') {
+                steps.push(Step::Go(std::path::PathBuf::from(path), 0));
+                steps.push(Step::CellCheck(what.to_string()));
+            }
+        }
+    }
+    // VERST_BENCH_PDF="заметка:файл.pdf"
+    if let Some(pair) = std::env::var_os("VERST_BENCH_PDF") {
+        let paths: Vec<_> = std::env::split_paths(&pair).collect();
+        if paths.len() == 2 {
+            steps.push(Step::Go(paths[0].clone(), 0));
+            steps.push(Step::PdfExport(paths[1].clone()));
         }
     }
     // VERST_BENCH_KEEP="файл@строка": правка снаружи в режиме «Просмотр».
@@ -968,6 +997,58 @@ fn run_steps(ctx: Ctx, mut steps: Vec<Step>) {
             ctx.toggle_view_mode();
             glib::timeout_add_local_once(Duration::from_millis(settle_ms()), move || {
                 report_mode_place(ctx, "переключение".to_string(), steps);
+            });
+        }
+        Step::CellCheck(what) => {
+            let Some(path) = ctx.focused_path() else {
+                run_steps(ctx, steps);
+                return;
+            };
+            let before = ctx.buffer_text(&path).unwrap_or_default();
+            ctx.bench_caret_in_cell(0, 1, 0);
+            match what.as_str() {
+                "delete" => ctx.table_delete_row(path.clone(), 0, 1, 0),
+                "below" => ctx.table_insert_row(path.clone(), 0, 1, 0, true),
+                "save" => {
+                    if let Some(entry) = ctx.bench_cell_entry() {
+                        entry.set_text("НОВОЕ");
+                    }
+                    ctx.save_focused();
+                }
+                _ => {}
+            }
+            let on_disk = std::fs::read_to_string(&path).unwrap_or_default();
+            let status = ctx.widgets.status.text();
+            glib::timeout_add_local_once(Duration::from_millis(600), move || {
+                ctx.deactivate_table_cells();
+                glib::timeout_add_local_once(Duration::from_millis(1500), move || {
+                    eprintln!("PROF cell_check {what}: было\n{before}\nстало\n{}\nсразу на диске новое: {}, статус {status:?}",
+                        ctx.buffer_text(&path).unwrap_or_default(), on_disk.contains("НОВОЕ"));
+                    run_steps(ctx, steps);
+                });
+            });
+        }
+        Step::PdfExport(dest) => {
+            if let Some(path) = ctx.focused_path() {
+                let text = ctx.buffer_text(&path).unwrap_or_default();
+                let html = text_workspace::markdown::render_html(
+                    &text,
+                    &path,
+                    None,
+                    &[],
+                    &|_| String::new(),
+                    "",
+                );
+                let base = path.parent().map(std::path::Path::to_path_buf);
+                ctx.write_pdf(html, base.unwrap_or_default(), dest.clone());
+            }
+            glib::timeout_add_local_once(Duration::from_millis(5000), move || {
+                eprintln!(
+                    "PROF pdf: файл {:?} байт, строка состояния {:?}",
+                    std::fs::metadata(&dest).map(|m| m.len()).ok(),
+                    ctx.widgets.status.text()
+                );
+                run_steps(ctx, steps);
             });
         }
         Step::DiskAppend => {

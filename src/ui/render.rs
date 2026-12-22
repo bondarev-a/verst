@@ -956,7 +956,14 @@ impl Ctx {
         })
     }
 
-    fn table_insert_row(&self, path: PathBuf, table: usize, row: usize, col: usize, below: bool) {
+    pub(super) fn table_insert_row(
+        &self,
+        path: PathBuf,
+        table: usize,
+        row: usize,
+        col: usize,
+        below: bool,
+    ) {
         let at = if below { row } else { row.saturating_sub(1) };
         let focus_row = if below { row + 1 } else { row.max(1) };
         self.apply_table_edit(&path, (table, focus_row, col), |text| {
@@ -964,7 +971,7 @@ impl Ctx {
         });
     }
 
-    fn table_delete_row(&self, path: PathBuf, table: usize, row: usize, col: usize) {
+    pub(super) fn table_delete_row(&self, path: PathBuf, table: usize, row: usize, col: usize) {
         if row == 0 {
             self.set_status("Заголовок таблицы не удаляется");
             return;
