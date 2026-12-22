@@ -84,7 +84,7 @@ pub fn mark_spans(source: &str) -> Vec<MarkSpan> {
         let span = MarkSpan {
             kind: MarkKind::CodeBlock,
             start: base - front.len(),
-            end: base,
+            end: base - front.len() + front.trim_end().len(),
         };
         out.insert(0, span);
     }
@@ -518,8 +518,7 @@ mod tests {
             .iter()
             .find(|s| s.kind == MarkKind::CodeBlock)
             .unwrap();
-        assert_eq!(block.start, 0);
-        assert!(source[block.start..block.end].contains("tags: [проект]"));
+        assert_eq!(&source[block.start..block.end], "---\ntags: [проект]\n---");
     }
 
     #[test]

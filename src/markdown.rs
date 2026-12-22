@@ -415,7 +415,7 @@ pub fn render_html(
     let rewriter = Rewriter {
         from,
         source,
-        headings: OnceCell::new(),
+        sections: OnceCell::new(),
         pin,
         lookup: WikiLookup::new(files),
         href,
@@ -542,8 +542,8 @@ struct Rewriter<'a, F: Fn(LocalLink) -> String> {
     from: &'a Path,
     /// Текст текущего файла: по нему ищется заголовок у `[[#Раздел]]`.
     source: &'a str,
-    /// Его заголовки: в оглавлении из ссылок они нужны каждой строке.
-    headings: OnceCell<Vec<Heading>>,
+    /// Его разделы: в оглавлении из ссылок они нужны каждой строке.
+    sections: OnceCell<Sections>,
     pin: Option<&'a Path>,
     lookup: WikiLookup<'a>,
     href: &'a F,
@@ -572,9 +572,7 @@ impl<F: Fn(LocalLink) -> String> Rewriter<'_, F> {
 
     /// Строка раздела в этом же файле.
     fn line_here(&self, fragment: &str) -> Option<usize> {
-        find_fragment(self.source, fragment, || {
-            self.headings.get_or_init(|| headings(self.source))
-        })
+        find_fragment(self.source, fragment, &self.sections)
     }
 
     fn link_event<'e>(&self, event: Event<'e>) -> Event<'e> {
@@ -1112,19 +1110,12 @@ fn heading_line(path: &Path, fragment: &str) -> Option<usize> {
 /// Заголовок сравнивается без учёта регистра или по слагу; у вложенного
 /// `#Глава#Часть` берётся последний.
 pub fn fragment_line(text: &str, fragment: &str) -> Option<usize> {
-    let mut found = Vec::new();
-    find_fragment(text, fragment, || {
-        found = headings(text);
-        &found
-    })
+    find_fragment(text, fragment, &OnceCell::new())
 }
 
-/// Заголовки спрашиваются, только когда нужны: `#^метка` ищется без них.
-fn find_fragment<'h>(
-    text: &str,
-    fragment: &str,
-    headings: impl FnOnce() -> &'h [Heading],
-) -> Option<usize> {
+/// `sections` заполняется, только когда нужны заголовки, и годится для
+/// следующих ссылок на тот же текст.
+fn find_fragment(text: &str, fragment: &str, sections: &OnceCell<Sections>) -> Option<usize> {
     let fragment = fragment.trim();
     if let Some(block) = fragment.strip_prefix('^') {
         let mark = format!("^{}", block.trim());
@@ -1138,15 +1129,47 @@ fn find_fragment<'h>(
     if wanted.is_empty() {
         return None;
     }
-    let lower = wanted.to_lowercase();
-    let want = slug(wanted);
-    headings()
-        .iter()
-        .find(|heading| {
-            heading.text.to_lowercase() == lower
-                || (!want.is_empty() && slug(&heading.text) == want)
-        })
-        .map(|heading| heading.line)
+    sections
+        .get_or_init(|| Sections::new(&headings(text)))
+        .line(wanted)
+}
+
+/// Строки заголовков по написанию. Одинаковые заголовки — остаётся первый.
+#[derive(Default)]
+struct Sections {
+    exact: HashMap<String, usize>,
+    slugs: HashMap<String, usize>,
+    /// Слаги без дефисов. GitHub выбрасывает знаки препинания из адреса
+    /// раздела: `Blocking I/O` — `#blocking-io`, а не `#blocking-i-o`.
+    letters: HashMap<String, usize>,
+}
+
+impl Sections {
+    fn new(headings: &[Heading]) -> Self {
+        let mut out = Self::default();
+        for heading in headings {
+            let slug = slug(&heading.text);
+            let lower = heading.text.to_lowercase();
+            out.exact.entry(lower).or_insert(heading.line);
+            if !slug.is_empty() {
+                let letters = slug.replace('-', "");
+                out.letters.entry(letters).or_insert(heading.line);
+                out.slugs.entry(slug).or_insert(heading.line);
+            }
+        }
+        out
+    }
+
+    fn line(&self, wanted: &str) -> Option<usize> {
+        let slug = slug(wanted);
+        let exact = self.exact.get(&wanted.to_lowercase());
+        exact
+            .into_iter()
+            .chain(self.slugs.get(&slug))
+            .min()
+            .or_else(|| self.letters.get(&slug.replace('-', "")))
+            .copied()
+    }
 }
 
 pub fn heading_slug(text: &str) -> String {
@@ -1604,6 +1627,9 @@ up: \"[[Верх]]\"
         assert!(html.contains(r#"<a href="open:/repo/index.md:0">и</a>"#));
         assert!(html.contains(&format!("<a href=\"#{}\">нет</a>", encode_path("нет"))));
         assert!(extract_links(source).is_empty());
+        let github = "# Blocking I/O: зачем?\n";
+        assert_eq!(fragment_line(github, "blocking-io-зачем"), Some(0));
+        assert_eq!(fragment_line(github, "blocking"), None);
     }
 
     #[test]
