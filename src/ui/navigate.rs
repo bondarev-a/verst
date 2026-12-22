@@ -135,12 +135,21 @@ impl Ctx {
         let here = self.capture_place();
         let dest = {
             let mut state = self.state.borrow_mut();
+            // Удалённые с тех пор файлы пропускаются. Текст открытого файла
+            // остаётся в окне, поэтому он ещё доступен.
+            let open: Vec<PathBuf> = state.buffers.keys().cloned().collect();
+            state.nav.skip_missing(backward, |path| {
+                path.exists() || open.iter().any(|item| item == path)
+            });
             if backward {
                 state.nav.back(here)
             } else {
                 state.nav.forward(here)
             }
         };
+        if dest.is_some() {
+            self.refine_left_place(backward);
+        }
         let Some(dest) = dest else {
             self.update_nav_buttons();
             return;
@@ -207,7 +216,11 @@ impl Ctx {
                 .views
                 .iter()
                 .any(|view| *view.upcast_ref::<gtk4::Widget>() == focus);
-            let in_view = self.widgets.views.iter().any(|view| focus.is_ancestor(view));
+            let in_view = self
+                .widgets
+                .views
+                .iter()
+                .any(|view| focus.is_ancestor(view));
             let page = &self.widgets.preview;
             if focus == *page.upcast_ref::<gtk4::Widget>() || focus.is_ancestor(page) {
                 return EditSpot::Page;
@@ -215,7 +228,9 @@ impl Ctx {
             if !is_view && !in_view {
                 let text = focus.is::<gtk4::Text>()
                     || focus.is::<gtk4::TextView>()
-                    || focus.downcast_ref::<gtk4::Label>().is_some_and(|l| l.is_selectable());
+                    || focus
+                        .downcast_ref::<gtk4::Label>()
+                        .is_some_and(|l| l.is_selectable());
                 if text {
                     return EditSpot::Field(focus);
                 }

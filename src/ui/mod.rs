@@ -47,7 +47,9 @@ fn page_print(parts: impl std::hash::Hash) -> u64 {
 }
 
 fn modified_time(path: &Path) -> Option<std::time::SystemTime> {
-    std::fs::metadata(path).and_then(|meta| meta.modified()).ok()
+    std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
 }
 
 fn print_page(html: &str) -> String {
@@ -422,7 +424,6 @@ struct Widgets {
     ask_insert: gtk4::Button,
     ask_note: gtk4::Label,
     ask_log: gtk4::Box,
-    ask_pending: Rc<RefCell<Option<ask::PendingAsk>>>,
     ask_hold: Rc<RefCell<Option<ask::AskHold>>>,
     ask_seen: Rc<RefCell<Option<ask::Seen>>>,
     ask_frozen: Rc<Cell<bool>>,
@@ -1184,7 +1185,6 @@ impl Ctx {
             ask_insert: ask.insert,
             ask_note: ask.note,
             ask_log,
-            ask_pending: ask.pending,
             ask_hold: ask.hold,
             ask_seen: ask.seen,
             ask_frozen: ask.frozen,
@@ -1774,7 +1774,9 @@ impl Ctx {
                         gtk4::gdk::ModifierType::CONTROL_MASK | gtk4::gdk::ModifierType::ALT_MASK,
                     );
                 if typed && ctx.focused_path().is_none() {
-                    ctx.set_status("Откройте файл или создайте заметку: без файла текст не сохранится");
+                    ctx.set_status(
+                        "Откройте файл или создайте заметку: без файла текст не сохранится",
+                    );
                 }
                 glib::Propagation::Proceed
             });
@@ -2546,7 +2548,10 @@ impl Ctx {
         self.state.borrow_mut().loading = false;
         // Пока восстанавливалась сессия, страница не строилась: PDF или видео
         // из прошлого запуска ждали конца индексации.
-        if self.focused_path().is_some_and(|path| kind::is_view_only(&path)) {
+        if self
+            .focused_path()
+            .is_some_and(|path| kind::is_view_only(&path))
+        {
             self.refresh_preview_now();
         }
         self.save_session();
@@ -2892,7 +2897,11 @@ impl Ctx {
                     .session
                     .active_pin_path()
                     .is_some_and(|pin| index::is_within(pin, path))
-                && state.index.files.binary_search(&path.to_path_buf()).is_err()
+                && state
+                    .index
+                    .files
+                    .binary_search(&path.to_path_buf())
+                    .is_err()
         };
         if !fresh || !path.is_file() {
             return;
@@ -4692,7 +4701,11 @@ impl Ctx {
         };
         let (loading, nav_open, info_open) = {
             let state = self.state.borrow();
-            (state.loading, state.session.nav_open, state.session.info_open)
+            (
+                state.loading,
+                state.session.nav_open,
+                state.session.info_open,
+            )
         };
         if loading {
             return;
@@ -4962,6 +4975,10 @@ impl Ctx {
         box_.append(&entry);
         box_.append(&scrolled(&list));
         dialog.set_child(Some(&box_));
+        // Список на 20 000 путей освобождён, но malloc сам его не отдаёт.
+        dialog.connect_destroy(|_| {
+            glib::timeout_add_local_once(Duration::from_millis(500), support::release_freed_memory);
+        });
         dialog.present();
         entry.grab_focus();
     }

@@ -384,7 +384,14 @@ fn start_bench(ctx: Ctx) {
         for item in list.split(';').filter(|i| !i.is_empty()) {
             if let Some((path, line)) = item.rsplit_once('@') {
                 if let Ok(line) = line.parse() {
-                    steps.push(Step::PreviewJump(std::path::PathBuf::from(path), line));
+                    // Переход, прокрутка в начало и тот же переход ещё раз.
+                    let path = std::path::PathBuf::from(path);
+                    steps.push(Step::Go(path.clone(), 0));
+                    steps.push(Step::ModeToggle);
+                    steps.push(Step::PreviewJump(path.clone(), line));
+                    steps.push(Step::PreviewAt(0));
+                    steps.push(Step::PreviewJump(path, line));
+                    steps.push(Step::ModeToggle);
                 }
             }
         }
@@ -1027,7 +1034,11 @@ fn run_steps(ctx: Ctx, mut steps: Vec<Step>) {
                         if let Some(steps) = steps.borrow_mut().take() {
                             eprintln!(
                                 "PROF images_ready {}: {} мс {note}",
-                                if edit { "просмотр" } else { "редактор" },
+                                if edit {
+                                    "просмотр"
+                                } else {
+                                    "редактор"
+                                },
                                 begun.elapsed().as_millis()
                             );
                             run_steps(ctx.clone(), steps);
@@ -1044,7 +1055,10 @@ fn run_steps(ctx: Ctx, mut steps: Vec<Step>) {
                     );
                 } else {
                     let (shown, all) = ctx.live_images_shown();
-                    done(all > 0 && shown == all, format!("картинок {shown} из {all}"));
+                    done(
+                        all > 0 && shown == all,
+                        format!("картинок {shown} из {all}"),
+                    );
                 }
                 glib::ControlFlow::Continue
             });
@@ -1307,7 +1321,9 @@ fn run_steps(ctx: Ctx, mut steps: Vec<Step>) {
                             break;
                         };
                         let mut end = start;
-                        end.forward_to_line_end();
+                        if !end.ends_line() {
+                            end.forward_to_line_end();
+                        }
                         let text = buffer.text(&start, &end, true);
                         if let Some(col) = text.find(needle) {
                             let chars = text[..col].chars().count() as i32;

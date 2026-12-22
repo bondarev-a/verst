@@ -142,7 +142,9 @@ impl Ctx {
         // Место курсора остаётся в сессии: файл, закрытый по лимиту, потом
         // откроется там же.
         for pane in 0..2 {
-            if self.widgets.views[pane].buffer().upcast_ref::<glib::Object>()
+            if self.widgets.views[pane]
+                .buffer()
+                .upcast_ref::<glib::Object>()
                 == self.widgets.empty_buffer.upcast_ref::<glib::Object>()
             {
                 continue;

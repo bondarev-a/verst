@@ -177,7 +177,18 @@ impl Ctx {
                     }
                     match &span.kind {
                         MarkKind::Link { dest } => {
-                            if let Some(target) = markdown::resolve_markdown(&path, dest) {
+                            if let Some(fragment) = dest.strip_prefix('#') {
+                                // Ссылка на раздел этого же файла.
+                                let fragment = markdown::decode_path(fragment)
+                                    .unwrap_or_else(|| fragment.to_string());
+                                let line = ctx
+                                    .buffer_text(&path)
+                                    .and_then(|text| markdown::fragment_line(&text, &fragment));
+                                match line {
+                                    Some(line) => ctx.go(path.clone(), Some(line as u32)),
+                                    None => ctx.set_status("Раздел в этом файле не найден"),
+                                }
+                            } else if let Some(target) = markdown::resolve_markdown(&path, dest) {
                                 ctx.go(target, None);
                             }
                         }
