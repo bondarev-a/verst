@@ -92,6 +92,9 @@ struct ModeFrom {
     page: Option<u32>,
 }
 
+/// Высота списка тегов файла: около четырёх строк, дальше прокрутка.
+const TAGS_HEIGHT: i32 = 190;
+
 /// Содержимое бокового списка, по которому решается, перестраивать ли его.
 #[derive(PartialEq)]
 enum SideContent {
@@ -388,6 +391,7 @@ struct Widgets {
     link_caption: gtk4::Label,
     link_clear: gtk4::Button,
     tag_box: gtk4::FlowBox,
+    tag_scroll: gtk4::ScrolledWindow,
     graph: gtk4::DrawingArea,
     left_notebook: gtk4::Notebook,
     right_notebook: gtk4::Notebook,
@@ -794,7 +798,9 @@ impl Ctx {
         graph_area.set_hexpand(true);
         graph_area.set_vexpand(true);
         graph_area.set_content_width(280);
-        graph_area.set_content_height(360);
+        // Это минимум: на вкладке граф занимает всю высоту. Больше нельзя,
+        // скрытая вкладка отнимала бы место у тегов файла.
+        graph_area.set_content_height(160);
         let right = notebook_for(
             seams::PanelSide::Right,
             &[
@@ -843,7 +849,15 @@ impl Ctx {
         tag_box.set_margin_start(8);
         tag_box.set_margin_end(8);
         tag_box.set_margin_bottom(4);
-        tag_box.set_visible(false);
+        // Без предела сотня тегов растягивала панель, а с ней и всё окно.
+        let tag_scroll = gtk4::ScrolledWindow::new();
+        tag_scroll.set_child(Some(&tag_box));
+        tag_scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+        tag_scroll.set_propagate_natural_height(true);
+        tag_scroll.set_max_content_height(TAGS_HEIGHT);
+        // Полоса рядом с тегами, а не поверх них: видно, что список длиннее.
+        tag_scroll.set_overlay_scrolling(false);
+        tag_scroll.set_visible(false);
         let file_facts = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
         file_facts.add_css_class("file-facts");
         file_facts.set_hexpand(true);
@@ -853,7 +867,7 @@ impl Ctx {
         doc_side.set_hexpand(false);
         doc_side.append(&doc_head);
         doc_side.append(&doc_label);
-        doc_side.append(&tag_box);
+        doc_side.append(&tag_scroll);
         doc_side.append(&file_facts);
         doc_side.append(&right);
         search_list.add_css_class("navigation-sidebar");
@@ -1149,6 +1163,7 @@ impl Ctx {
             link_caption,
             link_clear,
             tag_box,
+            tag_scroll,
             graph: graph_area,
             left_notebook: left,
             right_notebook: right,
@@ -4160,31 +4175,54 @@ impl Ctx {
             .map(|text| markdown::extract_tags(&text))
             .unwrap_or_default();
         let active = self.state.borrow().tag_query.clone();
-        if !self.side_changed("tags", SideContent::Tags(wanted, active)) {
+        let same_tags = matches!(
+            self.state.borrow().side_shown.get("tags"),
+            Some(SideContent::Tags(shown, _)) if *shown == wanted
+        );
+        if !self.side_changed("tags", SideContent::Tags(wanted, active.clone())) {
             return;
         }
+        // Сменился только выбранный тег: кнопки остаются, и список не
+        // прокручивается к началу.
+        if same_tags {
+            let wanted = active.map(|tag| format!("#{tag}"));
+            let mut child = self.widgets.tag_box.first_child();
+            while let Some(item) = child {
+                child = item.next_sibling();
+                let button = item.first_child().and_downcast::<gtk4::Button>();
+                if let Some(button) = button {
+                    if wanted.is_some() && button.label().map(String::from) == wanted {
+                        button.add_css_class("tag-chip-on");
+                    } else {
+                        button.remove_css_class("tag-chip-on");
+                    }
+                }
+            }
+            return;
+        }
+        self.widgets.tag_scroll.vadjustment().set_value(0.0);
         while let Some(child) = self.widgets.tag_box.first_child() {
             self.widgets.tag_box.remove(&child);
         }
         let Some(path) = self.focused_path() else {
-            self.widgets.tag_box.set_visible(false);
+            self.widgets.tag_scroll.set_visible(false);
             return;
         };
         if !is_markdown(&path) {
-            self.widgets.tag_box.set_visible(false);
+            self.widgets.tag_scroll.set_visible(false);
             return;
         }
         let Some(text) = self.buffer_text(&path) else {
-            self.widgets.tag_box.set_visible(false);
+            self.widgets.tag_scroll.set_visible(false);
             return;
         };
         let tags = markdown::extract_tags(&text);
         if tags.is_empty() {
-            self.widgets.tag_box.set_visible(false);
+            self.widgets.tag_scroll.set_visible(false);
             return;
         }
         let active = self.state.borrow().tag_query.clone();
-        self.widgets.tag_box.set_visible(true);
+        self.widgets.tag_scroll.set_visible(true);
         for tag in tags {
             let button = gtk4::Button::with_label(&format!("#{tag}"));
             button.add_css_class("flat");
@@ -4375,7 +4413,7 @@ impl Ctx {
             return;
         }
         let width = self.widgets.graph.width().max(280);
-        let height = self.widgets.graph.height().max(360);
+        let height = self.widgets.graph.height().max(160);
         let current = self.focused_path();
         let layout = {
             let state = self.state.borrow();

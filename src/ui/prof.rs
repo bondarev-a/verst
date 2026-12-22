@@ -260,6 +260,7 @@ enum Step {
     /// строка оказалась на трети высоты окна и сколько прокручено.
     PreviewJump(std::path::PathBuf, u32),
     Ask(bool),
+    Tags,
     /// Встать в редакторе на строку: курсор и прокрутка.
     EditorAt(u32),
     /// Прокрутить страницу предпросмотра к строке.
@@ -447,6 +448,11 @@ fn start_bench(ctx: Ctx) {
             steps.push(Step::Go(paths[0].clone(), 0));
             steps.push(Step::PdfExport(paths[1].clone()));
         }
+    }
+    // VERST_BENCH_TAGS="файл": прокрутить теги, выбрать один, снять окно.
+    if let Some(path) = std::env::var_os("VERST_BENCH_TAGS") {
+        steps.push(Step::Go(std::path::PathBuf::from(path), 0));
+        steps.push(Step::Tags);
     }
     // VERST_BENCH_ASK="файл": вопрос ИИ с ответом и с закрытием до ответа.
     // Адрес сервера берётся из inference.json в каталоге настроек прогона.
@@ -981,6 +987,39 @@ fn run_steps(ctx: Ctx, mut steps: Vec<Step>) {
                         diff
                     );
                     run_steps(ctx, steps);
+                });
+            });
+        }
+        Step::Tags => {
+            glib::timeout_add_local_once(Duration::from_millis(1000), move || {
+                let tags = ctx.widgets.tag_scroll.clone();
+                let adj = tags.vadjustment();
+                adj.set_value(adj.upper() / 2.0);
+                let before = adj.value();
+                let mut child = ctx.widgets.tag_box.first_child();
+                for _ in 0..ctx.widgets.tag_box.observe_children().n_items() / 2 {
+                    child = child.and_then(|item| item.next_sibling());
+                }
+                if let Some(button) = child
+                    .and_then(|item| item.first_child())
+                    .and_downcast::<gtk4::Button>()
+                {
+                    button.emit_clicked();
+                }
+                glib::timeout_add_local_once(Duration::from_millis(1000), move || {
+                    eprintln!(
+                        "PROF tags: окно {}, область {} из {}, прокрутка {before:.0} -> {:.0}",
+                        ctx.widgets.window.height(),
+                        tags.height(),
+                        adj.upper(),
+                        adj.value()
+                    );
+                    save_shot(&ctx, "tags-picked");
+                    ctx.show_panel("graph");
+                    glib::timeout_add_local_once(Duration::from_millis(800), move || {
+                        save_shot(&ctx, "tags-graph");
+                        run_steps(ctx, steps);
+                    });
                 });
             });
         }
