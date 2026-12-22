@@ -736,14 +736,15 @@ mod tests {
         }
         assert_eq!(carets.len(), 200);
         assert_eq!(carets[0].path, PathBuf::from("/a"));
-        let mut session = Session::default();
-        session.carets = (0..500)
-            .map(|index| CaretPlace {
-                path: PathBuf::from(format!("/n{index}")),
-                line: 0,
-                column: 0,
-            })
-            .collect();
+        let caret = |index: usize| CaretPlace {
+            path: PathBuf::from(format!("/n{index}")),
+            line: 0,
+            column: 0,
+        };
+        let mut session = Session {
+            carets: (0..500).map(caret).collect(),
+            ..Session::default()
+        };
         session.normalize();
         assert_eq!(session.carets.len(), 200);
         assert_eq!(session.carets[199].path, PathBuf::from("/n499"));
@@ -864,12 +865,14 @@ mod tests {
         let pinned = dir.join("закреплён.md");
         let link = dir.join("ссылка.md");
         std::os::unix::fs::symlink(&in_mount, &link).unwrap();
-        let mut session = Session::default();
-        session.pins = vec![mount.join("проект"), dir.join("нет")];
-        session.active_pin = Some(1);
-        session.pinned_files = vec![in_mount.clone(), pinned.clone()];
-        session.open_files = vec![in_mount, deeper, link, gone.clone()];
-        session.recent_files = vec![gone.clone(), pinned];
+        let session = Session {
+            pins: vec![mount.join("проект"), dir.join("нет")],
+            active_pin: Some(1),
+            pinned_files: vec![in_mount.clone(), pinned.clone()],
+            open_files: vec![in_mount, deeper, link, gone.clone()],
+            recent_files: vec![gone.clone(), pinned],
+            ..Session::default()
+        };
         let sweep = session.sweep_missing();
         assert!(sweep.pins.is_empty());
         assert_eq!(sweep.files, vec![gone]);
@@ -878,9 +881,11 @@ mod tests {
 
     #[test]
     fn removed_pin_leaves_the_active_one() {
-        let mut session = Session::default();
-        session.pins = ["/a", "/b", "/c"].map(PathBuf::from).to_vec();
-        session.active_pin = Some(1);
+        let mut session = Session {
+            pins: ["/a", "/b", "/c"].map(PathBuf::from).to_vec(),
+            active_pin: Some(1),
+            ..Session::default()
+        };
         session.remove_pin(Path::new("/a"));
         assert_eq!(session.active_pin_path(), Some(Path::new("/b")));
         session.remove_pin(Path::new("/нет"));
@@ -894,10 +899,12 @@ mod tests {
     #[test]
     fn surplus_closes_the_longest_unused() {
         let paths = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
-        let mut session = Session::default();
-        session.open_files = paths(&["/a", "/b", "/c", "/d", "/e"]);
-        session.recent_files = paths(&["/a", "/d", "/b", "/e"]);
-        session.open_limit = 5;
+        let mut session = Session {
+            open_files: paths(&["/a", "/b", "/c", "/d", "/e"]),
+            recent_files: paths(&["/a", "/d", "/b", "/e"]),
+            open_limit: 5,
+            ..Session::default()
+        };
         assert!(session.surplus_open(&[]).is_empty());
         session.open_limit = 2;
         assert_eq!(session.surplus_open(&[]), paths(&["/c", "/e", "/b"]));
