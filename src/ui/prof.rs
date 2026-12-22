@@ -258,6 +258,18 @@ enum Step {
     /// В режиме «Просмотр» перейти по ссылке на строку и доложить, какая
     /// строка оказалась на трети высоты окна и сколько прокручено.
     PreviewJump(std::path::PathBuf, u32),
+    /// Встать в редакторе на строку: курсор и прокрутка.
+    EditorAt(u32),
+    /// Прокрутить страницу предпросмотра к строке.
+    PreviewAt(u32),
+    /// Переключить режим (Ctrl+E) и доложить место в документе.
+    ModeToggle,
+    /// Плавно прокрутить редактор и замерить длительность кадров.
+    FrameScroll,
+    /// То же для страницы предпросмотра: интервалы между кадрами WebKit.
+    PreviewFrames,
+    /// Дописать строку в открытый файл другой программой (файл портится).
+    DiskAppend,
     Quit,
 }
 
@@ -368,6 +380,52 @@ fn start_bench(ctx: Ctx) {
                     steps.push(Step::PreviewJump(std::path::PathBuf::from(path), line));
                 }
             }
+        }
+    }
+    // VERST_BENCH_MODE="файл@строка редактора@строка предпросмотра;…"
+    if let Ok(list) = std::env::var("VERST_BENCH_MODE") {
+        for item in list.split(';').filter(|i| !i.is_empty()) {
+            let mut parts = item.rsplitn(3, '@');
+            let preview = parts.next().and_then(|n| n.parse().ok());
+            let editor = parts.next().and_then(|n| n.parse().ok());
+            if let (Some(preview), Some(editor), Some(path)) = (preview, editor, parts.next()) {
+                steps.push(Step::Go(std::path::PathBuf::from(path), 0));
+                steps.push(Step::EditorAt(editor));
+                for _ in 0..4 {
+                    steps.push(Step::ModeToggle);
+                }
+                steps.push(Step::ModeToggle);
+                steps.push(Step::PreviewAt(preview));
+                for _ in 0..3 {
+                    steps.push(Step::ModeToggle);
+                }
+            }
+        }
+    }
+    // VERST_BENCH_KEEP="файл@строка": правка снаружи в режиме «Просмотр».
+    if let Ok(item) = std::env::var("VERST_BENCH_KEEP") {
+        if let Some((path, line)) = item.rsplit_once('@') {
+            steps.push(Step::Go(std::path::PathBuf::from(path), 0));
+            steps.push(Step::ModeToggle);
+            steps.push(Step::PreviewAt(line.parse().unwrap_or(0)));
+            steps.push(Step::DiskAppend);
+            steps.push(Step::ModeToggle);
+        }
+    }
+    if let Some(list) = std::env::var_os("VERST_BENCH_FRAMES") {
+        for path in std::env::split_paths(&list) {
+            steps.push(Step::Go(path, 0));
+            steps.push(Step::FrameScroll);
+        }
+    }
+    if let Some(list) = std::env::var_os("VERST_BENCH_PREVIEW_FRAMES") {
+        for path in std::env::split_paths(&list) {
+            steps.push(Step::Go(path, 0));
+            steps.push(Step::ModeToggle);
+            // Первый проход — с декодированием картинок, второй — по готовым.
+            steps.push(Step::PreviewFrames);
+            steps.push(Step::PreviewFrames);
+            steps.push(Step::ModeToggle);
         }
     }
     if let Some(file) = std::env::var_os("VERST_BENCH_CELL_CLIP") {
@@ -893,6 +951,41 @@ fn run_steps(ctx: Ctx, mut steps: Vec<Step>) {
                 });
             });
         }
+        Step::EditorAt(line) => {
+            ctx.place_cursor(ctx.focused_index(), line, 0, true);
+            ctx.scroll_editor_to_line(line);
+            glib::timeout_add_local_once(Duration::from_millis(600), move || {
+                report_mode_place(ctx, format!("редактор на {line}"), steps);
+            });
+        }
+        Step::PreviewAt(line) => {
+            ctx.scroll_preview_to_line(line, 0);
+            glib::timeout_add_local_once(Duration::from_millis(600), move || {
+                report_mode_place(ctx, format!("предпросмотр на {line}"), steps);
+            });
+        }
+        Step::ModeToggle => {
+            ctx.toggle_view_mode();
+            glib::timeout_add_local_once(Duration::from_millis(settle_ms()), move || {
+                report_mode_place(ctx, "переключение".to_string(), steps);
+            });
+        }
+        Step::DiskAppend => {
+            use std::io::Write;
+            if let Some(path) = ctx.focused_path() {
+                let _ = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(path)
+                    .and_then(|mut file| writeln!(file, "\nдописано снаружи"));
+            }
+            glib::timeout_add_local_once(Duration::from_millis(2500), move || {
+                let text = ctx.focused_path().and_then(|path| ctx.buffer_text(&path));
+                let seen = text.is_some_and(|text| text.contains("дописано снаружи"));
+                report_mode_place(ctx, format!("правка снаружи, в буфере {seen}"), steps);
+            });
+        }
+        Step::FrameScroll => frame_scroll(ctx, steps),
+        Step::PreviewFrames => preview_frames(ctx, steps),
         Step::CellClipboard => {
             ctx.bench_caret_in_cell(0, 1, 0);
             let Some(entry) = ctx.bench_cell_entry() else {
@@ -1390,6 +1483,126 @@ fn shoot(ctx: &Ctx, name: &str) -> bool {
 
 /// Прокрутка вниз и вверх с курсором на каждой строке-шаге и правкой текста:
 /// служебные символы на строке курсора то показываются, то прячутся.
+/// Режим, строка на трети высоты окна в редакторе и в предпросмотре, курсор.
+fn report_mode_place(ctx: Ctx, label: String, steps: Vec<Step>) {
+    let mode = ctx.state.borrow().view_mode;
+    let buffer = ctx.focused_view().buffer();
+    let cursor = buffer.iter_at_mark(&buffer.get_insert()).line();
+    if mode == super::ViewMode::Preview {
+        let next = ctx.clone();
+        ctx.read_preview_anchor(move |line| {
+            eprintln!("PROF mode {label}: предпросмотр, на экране {line:?}, курсор {cursor}");
+            run_steps(next, steps);
+        });
+        return;
+    }
+    eprintln!(
+        "PROF mode {label}: редактор, на экране {:?}, курсор {cursor}",
+        ctx.editor_anchor_line()
+    );
+    run_steps(ctx, steps);
+}
+
+fn preview_frames(ctx: Ctx, steps: Vec<Step>) {
+    let script = r#"
+      var s = document.scrollingElement || document.documentElement;
+      s.scrollTop = window.verstFrom || 0;
+      window.verstFrames = '';
+      (function (done) {
+        var times = [], last = 0, n = 0;
+        function step(now) {
+          if (last) times.push(now - last);
+          last = now;
+          s.scrollTop += 40;
+          if (++n < 121) { requestAnimationFrame(step); return; }
+          times.sort(function (a, b) { return a - b; });
+          var at = function (p) { return times[Math.floor((times.length - 1) * p)].toFixed(1); };
+          var sum = times.reduce(function (a, b) { return a + b; }, 0);
+          done(times.length + ' кадров за ' + sum.toFixed(0) + ' мс, медиана ' + at(0.5) +
+               ' мс, 90% ' + at(0.9) + ' мс, макс ' + at(1) + ' мс, картинок ' +
+               document.images.length + ', прокручено ' + s.scrollTop.toFixed(0));
+        }
+        requestAnimationFrame(step);
+      })(function (text) { window.verstFrames = text; });
+      1"#;
+    // JS должен работать всё время прокрутки, а не только на время вызова.
+    ctx.state.borrow_mut().preview_js = true;
+    ctx.eval_preview(script, |_| {});
+    wait_preview_frames(ctx, steps, 0);
+}
+
+fn wait_preview_frames(ctx: Ctx, steps: Vec<Step>, attempt: u32) {
+    glib::timeout_add_local_once(Duration::from_millis(500), move || {
+        let next = ctx.clone();
+        ctx.eval_preview("window.verstFrames || ''", move |value| {
+            let text = value.map(|v| v.to_str().to_string()).unwrap_or_default();
+            if text.is_empty() && attempt < 120 {
+                wait_preview_frames(next, steps, attempt + 1);
+                return;
+            }
+            eprintln!("PROF preview_frames: {text}");
+            next.state.borrow_mut().preview_js = false;
+            save_shot(&next, "preview-frames");
+            run_steps(next, steps);
+        });
+    });
+}
+
+/// 120 шагов по 40 точек; длительность кадра — от before_paint до after_paint.
+fn frame_scroll(ctx: Ctx, steps: Vec<Step>) {
+    let view = ctx.focused_view();
+    let (Some(scroll), Some(clock)) = (super::support::scrolled_of(&view), view.frame_clock())
+    else {
+        run_steps(ctx, steps);
+        return;
+    };
+    let times: std::rc::Rc<RefCell<Vec<f64>>> = Default::default();
+    let begin = std::rc::Rc::new(std::cell::Cell::new(Instant::now()));
+    let begin_set = begin.clone();
+    let before = clock.connect_before_paint(move |_| begin_set.set(Instant::now()));
+    let sink = times.clone();
+    let after = clock.connect_after_paint(move |_| {
+        sink.borrow_mut().push(ms(begin.get().elapsed()));
+    });
+    let mut handlers = vec![before, after];
+    let adj = scroll.vadjustment();
+    adj.set_value(0.0);
+    let mut tick = 0;
+    let started = Instant::now();
+    let mut steps = Some(steps);
+    glib::timeout_add_local(Duration::from_millis(16), move || {
+        tick += 1;
+        if tick <= 120 {
+            adj.set_value(adj.value() + 40.0);
+            return glib::ControlFlow::Continue;
+        }
+        for id in handlers.drain(..) {
+            clock.disconnect(id);
+        }
+        let mut list = times.borrow().clone();
+        list.sort_by(f64::total_cmp);
+        let at = |part: f64| list[((list.len() - 1) as f64 * part) as usize];
+        if !list.is_empty() {
+            eprintln!(
+                "PROF frames: {} кадров за {:.0} мс, медиана {:.1} мс, 90% {:.1} мс, макс {:.1} мс",
+                list.len(),
+                ms(started.elapsed()),
+                at(0.5),
+                at(0.9),
+                at(1.0)
+            );
+        }
+        for size in ctx.live_image_sizes() {
+            eprintln!("PROF live_image {size}");
+        }
+        save_shot(&ctx, "frames");
+        if let Some(steps) = steps.take() {
+            run_steps(ctx.clone(), steps);
+        }
+        glib::ControlFlow::Break
+    });
+}
+
 fn scroll_stress(ctx: Ctx, steps: Vec<Step>, tick: u32, line: i32) {
     let view = ctx.focused_view();
     let buffer = view.buffer();

@@ -14,6 +14,7 @@ pub mod kind;
 pub mod markdown;
 pub mod markup;
 pub mod notes;
+pub mod pictures;
 pub mod places;
 pub mod sandbox;
 pub mod seams;

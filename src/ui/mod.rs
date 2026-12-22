@@ -8,6 +8,7 @@ use gtk4::prelude::*;
 use gtk4::{gio, glib};
 use webkit6::prelude::{PolicyDecisionExt, WebViewExt};
 
+use text_workspace::pictures::{prepare_images, LIGHT_SCHEME};
 use text_workspace::session::ViewMode;
 use text_workspace::{graph, index, kind, markdown, places, seams, session, zoom};
 
@@ -164,6 +165,7 @@ mod files;
 mod lists;
 mod navigate;
 mod notes;
+mod pictures;
 pub(crate) mod prof;
 mod render;
 mod settings;
@@ -274,6 +276,16 @@ pub(super) struct State {
     /// Строка, к которой прокрутить предпросмотр, когда страница загрузится
     /// (переход по ссылке на раздел в режиме «Просмотр»).
     preview_jump: Option<u32>,
+    /// Страница заметки, которая сейчас в предпросмотре: файл и отпечаток
+    /// содержимого. Та же страница второй раз не грузится.
+    preview_page: Option<(PathBuf, u64)>,
+    /// Страница передана WebKit, но прежняя ещё не сменилась.
+    preview_loading: bool,
+    /// Номер загрузки: отложенная загрузка с прежним номером отменена.
+    preview_load: u64,
+    /// Строка, на которой переключение режима оставило предпросмотр. Если
+    /// страницу не прокручивали, курсор в редакторе остаётся на месте.
+    mode_line: Option<u32>,
     side_tick: u64,
     /// Растёт, когда меняется то, от чего зависят ссылки: индекс, граф
     /// чужого пина, активный пин. Кеши ссылок с другим значением устарели.
@@ -679,6 +691,9 @@ impl Ctx {
         editors.set_vexpand(true);
 
         let preview = offline_web_view();
+        if let Some(context) = preview.web_context() {
+            context.register_uri_scheme(LIGHT_SCHEME, pictures::serve_light);
+        }
         let settings = webkit6::Settings::new();
         settings.set_enable_javascript(false);
         settings.set_enable_javascript_markup(false);
@@ -1190,6 +1205,10 @@ impl Ctx {
                 preview_js: false,
                 search_stop: None,
                 preview_jump: None,
+                preview_page: None,
+                preview_loading: false,
+                preview_load: 0,
+                mode_line: None,
                 side_tick: 0,
                 links_gen: 0,
             })),
@@ -1884,14 +1903,29 @@ impl Ctx {
 
         let ctx = self.clone();
         self.widgets.preview.connect_load_changed(move |_, event| {
-            if event != webkit6::LoadEvent::Finished {
+            // Committed — прежняя страница уже сменилась новой. Finished ждать
+            // нельзя: он приходит после всех картинок. Размеры картинок
+            // указаны в странице, поэтому она больше не сдвинется.
+            if event != webkit6::LoadEvent::Committed {
                 return;
             }
-            let jump = ctx.state.borrow_mut().preview_jump.take();
+            let jump = {
+                let mut state = ctx.state.borrow_mut();
+                state.preview_loading = false;
+                state.preview_jump.take()
+            };
             if let Some(line) = jump {
                 ctx.scroll_preview_to_line(line, 0);
             }
         });
+        let ctx = self.clone();
+        self.widgets
+            .preview
+            .connect_web_process_terminated(move |_, _| {
+                let mut state = ctx.state.borrow_mut();
+                state.preview_page = None;
+                state.preview_loading = false;
+            });
         let ctx = self.clone();
         self.widgets
             .preview
@@ -2789,12 +2823,25 @@ impl Ctx {
             anchor
         };
         self.remember_focused_mode();
+        if next == ViewMode::Preview {
+            // Прокрутит load_preview_page, когда в окне будет нужная страница.
+            // Прокрутка сразу попадала в прежнюю страницу, и новая
+            // открывалась с начала.
+            let mut state = self.state.borrow_mut();
+            state.preview_jump = anchor;
+            state.mode_line = anchor;
+        }
         self.apply_view_mode();
         if next == ViewMode::Edit && self.focused_path().is_some_and(|path| is_markdown(&path)) {
             self.refresh_render_now();
-        }
-        if let Some(line) = anchor {
-            self.place_anchor(line, next == ViewMode::Preview);
+            if let Some(line) = anchor {
+                // Страницу прокрутили: курсор переходит туда же, иначе первая
+                // набранная буква вернула бы окно к старому месту.
+                if self.state.borrow().mode_line != Some(line) {
+                    self.place_cursor(self.focused_index(), line, 0, false);
+                }
+                self.place_anchor(line);
+            }
         }
         self.save_session();
     }
@@ -2822,11 +2869,7 @@ impl Ctx {
         }
     }
 
-    fn place_anchor(&self, line: u32, preview: bool) {
-        if preview {
-            self.scroll_preview_to_line(line, 0);
-            return;
-        }
+    fn place_anchor(&self, line: u32) {
         let tick = self.state.borrow().mode_tick;
         let ctx = self.clone();
         let mut attempts = 0;
@@ -2882,7 +2925,14 @@ impl Ctx {
         if !self.preview_page_shown() {
             return;
         }
-        if page_ready {
+        let shown = {
+            let state = self.state.borrow();
+            !state.preview_loading
+                && (page_ready
+                    || state.preview_page.as_ref().map(|(path, _)| path)
+                        == self.focused_path().as_ref())
+        };
+        if shown {
             self.scroll_preview_to_line(line, 0);
         } else {
             self.state.borrow_mut().preview_jump = Some(line);
@@ -2895,6 +2945,7 @@ impl Ctx {
         let script = format!(
             r#"(function(){{
   var nodes = document.querySelectorAll('[id^="twl"]');
+  if (document.readyState === 'loading') return 0;
   if (!nodes.length || window.innerHeight < 1) return 0;
   var want = {line};
   var pick = null;
@@ -2916,7 +2967,7 @@ impl Ctx {
         );
         self.eval_preview(&script, move |value| {
             let placed = value.map(|value| value.to_int32() == 1).unwrap_or(false);
-            if placed || attempt >= 20 {
+            if placed || attempt >= 60 {
                 return;
             }
             glib::timeout_add_local_once(Duration::from_millis(50), move || {
@@ -3360,9 +3411,7 @@ impl Ctx {
         };
         match kind::shown(&path) {
             kind::Shown::Picture => {
-                self.widgets
-                    .picture
-                    .set_file(Some(&gio::File::for_path(&path)));
+                pictures::show_file(&self.widgets.picture, &path);
                 self.blank_preview();
                 return;
             }
@@ -3445,13 +3494,76 @@ impl Ctx {
             &shell_link,
             "twmissing:",
         );
+        self.load_preview_page(&path, html);
+    }
+
+    /// Показать страницу заметки. Уже показанная не грузится заново, а после
+    /// правки файла страница остаётся на том же месте.
+    fn load_preview_page(&self, path: &Path, html: String) {
+        use std::hash::{Hash, Hasher};
+        let folder = path.parent().unwrap_or_else(|| Path::new("/"));
+        let mut print = std::collections::hash_map::DefaultHasher::new();
+        html.hash(&mut print);
+        let html = prepare_images(&html, folder, |file| {
+            let time = std::fs::metadata(file).and_then(|m| m.modified()).ok();
+            time.hash(&mut print);
+            text_workspace::pictures::size(file)
+        });
+        let page = (path.to_path_buf(), print.finish());
+        let (same, same_file, jump) = {
+            let state = self.state.borrow();
+            let shown = state.preview_page.as_ref();
+            (
+                shown == Some(&page),
+                shown.is_some_and(|(shown, _)| shown == path) && !state.preview_loading,
+                state.preview_jump,
+            )
+        };
+        if same {
+            // Если страница ещё грузится, прокрутит обработчик загрузки.
+            if !self.state.borrow().preview_loading {
+                self.state.borrow_mut().preview_jump = None;
+                if let Some(line) = jump {
+                    self.scroll_preview_to_line(line, 0);
+                }
+            }
+            return;
+        }
+        if same_file && jump.is_none() {
+            let tick = {
+                let mut state = self.state.borrow_mut();
+                state.preview_load = state.preview_load.wrapping_add(1);
+                state.preview_load
+            };
+            let ctx = self.clone();
+            self.read_preview_anchor(move |line| {
+                if ctx.state.borrow().preview_load != tick {
+                    return;
+                }
+                if ctx.state.borrow().preview_jump.is_none() {
+                    ctx.state.borrow_mut().preview_jump = line;
+                }
+                ctx.put_preview_page(page, &html);
+            });
+            return;
+        }
+        self.put_preview_page(page, &html);
+    }
+
+    fn put_preview_page(&self, page: (PathBuf, u64), html: &str) {
         self.arm_preview(false);
         // Каталог заметки как база: относительные картинки (![](pic.png))
         // находятся так же, как в редакторе. Без базы они не показывались.
-        let base = gio::File::for_path(path.parent().unwrap_or_else(|| Path::new("/"))).uri();
+        let folder = page.0.parent().unwrap_or_else(|| Path::new("/"));
+        let base = gio::File::for_path(folder).uri();
         let base = format!("{}/", base.trim_end_matches('/'));
         self.expect_preview(&base);
-        self.widgets.preview.load_html(&html, Some(&base));
+        {
+            let mut state = self.state.borrow_mut();
+            state.preview_page = Some(page);
+            state.preview_loading = true;
+        }
+        self.widgets.preview.load_html(html, Some(&base));
     }
 
     /// Теги, ссылки и граф текущего файла. Один вызов на переход или паузу в наборе.
@@ -3464,7 +3576,11 @@ impl Ctx {
     }
 
     fn expect_preview(&self, uri: &str) {
-        self.state.borrow_mut().preview_expect = Some(strip_fragment(uri).to_string());
+        let mut state = self.state.borrow_mut();
+        state.preview_expect = Some(strip_fragment(uri).to_string());
+        // Любая загрузка сменяет страницу заметки и отменяет отложенную.
+        state.preview_page = None;
+        state.preview_load = state.preview_load.wrapping_add(1);
     }
 
     /// Переход без клика допустим: это страница, которую загрузило приложение,
@@ -3485,7 +3601,7 @@ impl Ctx {
     }
 
     fn clear_picture(&self) {
-        self.widgets.picture.set_file(None::<&gio::File>);
+        pictures::clear_file(&self.widgets.picture);
     }
 
     fn blank_preview(&self) {

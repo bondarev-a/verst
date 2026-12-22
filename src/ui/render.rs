@@ -8,10 +8,12 @@ use gtk4::prelude::*;
 use gtk4::{glib, pango};
 use text_workspace::markdown;
 use text_workspace::markup::{mark_spans, MarkKind, MarkSpan};
+use text_workspace::pictures::decode_path;
 use text_workspace::session::ViewMode;
 use text_workspace::tables::{self, ColAlign, MdTable};
 use text_workspace::zoom;
 
+use super::pictures;
 use super::support::{buffer_text_of, is_markdown, menu_row, scrolled_of};
 use super::{Ctx, State, PREVIEW_MS};
 
@@ -305,6 +307,18 @@ impl Ctx {
         if self.scroll_editor_to_line(line) {
             self.state.borrow_mut().pending_view_line = None;
         }
+    }
+
+    /// Для замеров: размеры картинок в редакторе, как их разместил GTK.
+    pub(super) fn live_image_sizes(&self) -> Vec<String> {
+        let state = self.state.borrow();
+        state
+            .render
+            .images
+            .iter()
+            .flat_map(|image| image.widgets.iter().flatten())
+            .map(|widget| format!("{}×{}", widget.width(), widget.height()))
+            .collect()
     }
 
     /// Для замеров: сколько сеток таблиц в первой панели.
@@ -2305,8 +2319,12 @@ impl Ctx {
         let mut widgets = [None, None];
         for (pane, slot) in widgets.iter_mut().enumerate() {
             if self.pane_shows(pane, buffer) {
-                let widget = image_widget(file.as_deref());
-                self.widgets.views[pane].add_child_at_anchor(&widget, &anchor);
+                let view = &self.widgets.views[pane];
+                // Поля, номера строк и полоса прокрутки — не под картинку.
+                let room = (view.width() - 90).clamp(160, 900) as u32;
+                let scale = view.scale_factor().max(1) as u32;
+                let widget = pictures::thumb_widget(file.as_deref(), room, scale);
+                view.add_child_at_anchor(&widget, &anchor);
                 *slot = Some(widget);
             }
         }
@@ -3424,77 +3442,18 @@ fn skip_word(text: &str, pos: i32, dir: i32) -> i32 {
     }
 }
 
-thread_local! {
-    /// Декодированные картинки по пути и времени изменения файла. Picture
-    /// декодировал файл в главном потоке при каждой перестройке таблиц и
-    /// картинок, при каждом возврате в файл и для каждой панели отдельно.
-    static TEXTURES: RefCell<Vec<(PathBuf, std::time::SystemTime, gtk4::gdk::Texture)>> =
-        const { RefCell::new(Vec::new()) };
-}
-
-/// Предел кэша по памяти: несжатая картинка 3000×2000 — это 24 МБ.
-const TEXTURE_CACHE_BYTES: usize = 96 * 1024 * 1024;
-
-fn texture_bytes(texture: &gtk4::gdk::Texture) -> usize {
-    texture.width().max(0) as usize * texture.height().max(0) as usize * 4
-}
-
-fn cached_texture(path: &Path) -> Option<gtk4::gdk::Texture> {
-    let modified = std::fs::metadata(path)
-        .and_then(|meta| meta.modified())
-        .ok()?;
-    let hit = TEXTURES.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        let at = cache
-            .iter()
-            .position(|(p, m, _)| p == path && *m == modified)?;
-        let entry = cache.remove(at);
-        let texture = entry.2.clone();
-        cache.push(entry);
-        Some(texture)
-    });
-    if hit.is_some() {
-        return hit;
-    }
-    let texture = gtk4::gdk::Texture::from_file(&gtk4::gio::File::for_path(path)).ok()?;
-    TEXTURES.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        cache.retain(|(p, _, _)| p != path);
-        cache.push((path.to_path_buf(), modified, texture.clone()));
-        // Самые давние вон, пока не уложимся; последняя остаётся всегда.
-        while cache.len() > 1
-            && cache
-                .iter()
-                .map(|(_, _, t)| texture_bytes(t))
-                .sum::<usize>()
-                > TEXTURE_CACHE_BYTES
-        {
-            cache.remove(0);
-        }
-    });
-    Some(texture)
-}
-
-fn image_widget(path: Option<&Path>) -> gtk4::Widget {
-    if let Some(texture) = path.filter(|path| path.is_file()).and_then(cached_texture) {
-        let picture = gtk4::Picture::for_paintable(&texture);
-        picture.set_can_shrink(true);
-        picture.set_content_fit(gtk4::ContentFit::ScaleDown);
-        picture.set_size_request(-1, 120);
-        picture.upcast()
-    } else {
-        let label = gtk4::Label::new(Some("[изображение]"));
-        label.add_css_class("dim-label");
-        label.upcast()
-    }
-}
-
 fn resolve_image(from: &Path, dest: &str) -> Option<PathBuf> {
     if dest.starts_with("http://") || dest.starts_with("https://") {
         return None;
     }
     let parent = from.parent().unwrap_or_else(|| Path::new("."));
-    let path = parent.join(dest);
+    // В разметке путь бывает с `%20` вместо пробела.
+    let plain = parent.join(dest);
+    let path = if plain.exists() {
+        plain
+    } else {
+        decode_path(dest).map_or(plain, |dest| parent.join(dest))
+    };
     path.canonicalize().ok().or(Some(path))
 }
 
