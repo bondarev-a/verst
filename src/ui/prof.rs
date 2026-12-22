@@ -259,6 +259,7 @@ enum Step {
     /// В режиме «Просмотр» перейти по ссылке на строку и доложить, какая
     /// строка оказалась на трети высоты окна и сколько прокручено.
     PreviewJump(std::path::PathBuf, u32),
+    Ask(bool),
     /// Встать в редакторе на строку: курсор и прокрутка.
     EditorAt(u32),
     /// Прокрутить страницу предпросмотра к строке.
@@ -446,6 +447,13 @@ fn start_bench(ctx: Ctx) {
             steps.push(Step::Go(paths[0].clone(), 0));
             steps.push(Step::PdfExport(paths[1].clone()));
         }
+    }
+    // VERST_BENCH_ASK="файл": вопрос ИИ с ответом и с закрытием до ответа.
+    // Адрес сервера берётся из inference.json в каталоге настроек прогона.
+    if let Some(path) = std::env::var_os("VERST_BENCH_ASK") {
+        steps.push(Step::Go(std::path::PathBuf::from(path), 0));
+        steps.push(Step::Ask(false));
+        steps.push(Step::Ask(true));
     }
     // VERST_BENCH_KEEP="файл@строка": правка снаружи в режиме «Просмотр».
     if let Ok(item) = std::env::var("VERST_BENCH_KEEP") {
@@ -972,6 +980,18 @@ fn run_steps(ctx: Ctx, mut steps: Vec<Step>) {
                         after.chars().count(),
                         diff
                     );
+                    run_steps(ctx, steps);
+                });
+            });
+        }
+        Step::Ask(close) => {
+            let buffer = ctx.focused_view().buffer();
+            let mut end = buffer.start_iter();
+            end.forward_to_line_end();
+            buffer.select_range(&buffer.start_iter(), &end);
+            glib::timeout_add_local_once(Duration::from_millis(800), move || {
+                ctx.bench_ask(close, move |ctx, report| {
+                    eprintln!("PROF ask закрыто={close}: {report}");
                     run_steps(ctx, steps);
                 });
             });

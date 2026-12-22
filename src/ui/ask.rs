@@ -339,6 +339,32 @@ impl Ctx {
         self.widgets.ask_chip.set_margin_bottom(0);
     }
 
+    pub(super) fn bench_ask(&self, close: bool, done: impl FnOnce(Ctx, String) + 'static) {
+        self.open_ask();
+        let ctx = self.clone();
+        let wait = std::time::Duration::from_millis(500);
+        gtk4::glib::timeout_add_local_once(wait, move || {
+            ctx.widgets.ask_entry.set_text("вопрос");
+            ctx.send_ask();
+            if close {
+                ctx.widgets.ask_popover.popdown();
+            }
+            gtk4::glib::timeout_add_local_once(wait * 8, move || {
+                let report = format!(
+                    "ответ «{}», «Заменить» {}, «Добавить» {}, заметка «{}», статус «{}», в журнале {}",
+                    ctx.widgets.ask_answer.text(),
+                    ctx.widgets.ask_replace.get_visible(),
+                    ctx.widgets.ask_insert.get_visible(),
+                    ctx.widgets.ask_note.text(),
+                    ctx.widgets.status.text(),
+                    inference::load_exchanges().len()
+                );
+                ctx.widgets.ask_popover.popdown();
+                done(ctx, report);
+            });
+        });
+    }
+
     fn open_ask(&self) {
         self.widgets.ask_frozen.set(true);
         let Some(hold) = self.pin_selection() else {
