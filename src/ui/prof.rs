@@ -1010,7 +1010,7 @@ fn run_steps(ctx: Ctx, mut steps: Vec<Step>) {
                 "delete" => ctx.table_delete_row(path.clone(), 0, 1, 0),
                 "below" => ctx.table_insert_row(path.clone(), 0, 1, 0, true),
                 "save" => {
-                    if let Some(entry) = ctx.bench_cell_entry() {
+                    if let Some(entry) = ctx.active_cell_entry() {
                         entry.set_text("НОВОЕ");
                     }
                     ctx.save_focused();
@@ -1069,7 +1069,7 @@ fn run_steps(ctx: Ctx, mut steps: Vec<Step>) {
         Step::PreviewFrames => preview_frames(ctx, steps),
         Step::CellClipboard => {
             ctx.bench_caret_in_cell(0, 1, 0);
-            let Some(entry) = ctx.bench_cell_entry() else {
+            let Some(entry) = ctx.active_cell_entry() else {
                 eprintln!("PROF cell_clip: ячейка не активна");
                 run_steps(ctx, steps);
                 return;

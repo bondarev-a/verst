@@ -215,6 +215,18 @@ const COMMANDS: &[CommandSpec] = &[
         accels: &["<Control>f"],
     },
     CommandSpec {
+        id: "find_next",
+        title: "Найти далее",
+        section: "Вид",
+        accels: &["F3", "<Control>g"],
+    },
+    CommandSpec {
+        id: "find_previous",
+        title: "Найти ранее",
+        section: "Вид",
+        accels: &["<Shift>F3", "<Control><Shift>g"],
+    },
+    CommandSpec {
         id: "reveal_disk",
         title: "Каталог в проводнике",
         section: "Вид",

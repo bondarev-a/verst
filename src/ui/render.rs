@@ -484,7 +484,8 @@ impl Ctx {
 
     /// Для замеров: вписать текст в активную ячейку таблицы.
     /// Для замеров: поле активной ячейки.
-    pub(super) fn bench_cell_entry(&self) -> Option<gtk4::Entry> {
+    /// Поле ввода активной ячейки.
+    pub(super) fn active_cell_entry(&self) -> Option<gtk4::Entry> {
         let (table, row, col) = self.focused_table_cell()?;
         self.table_entry(table, row, col)
     }
@@ -820,45 +821,106 @@ impl Ctx {
         self.table_insert_column(path, table, row, col, true);
     }
 
-    pub(super) fn commit_table_cell(
-        &self,
-        path: PathBuf,
-        table: usize,
-        row: usize,
-        col: usize,
-        value: String,
-    ) {
+    /// Записать текст ячейки в буфер. Неизменённая ячейка файл не трогает.
+    fn commit_table_cell(&self, path: &Path, table: usize, row: usize, col: usize, value: &str) {
         let Some(buffer) = self
             .state
             .borrow()
             .buffers
-            .get(&path)
+            .get(path)
             .map(|entry| entry.buffer.clone())
         else {
             return;
         };
         let text = buffer_text_of(&buffer);
-        let Some(cell) = tables::parse_tables(&text)
-            .get(table)
-            .and_then(|item| item.cell(row, col))
-            .cloned()
-        else {
+        let Some(next) = tables::set_cell(&text, table, row, col, value) else {
             return;
         };
-        if cell.text == value {
-            return;
-        }
-        self.state.borrow_mut().render.writing = true;
-        let mut start = iter_at_file_byte(&buffer, &text, cell.start);
-        let mut end = iter_at_file_byte(&buffer, &text, cell.end);
-        buffer.begin_user_action();
-        buffer.delete(&mut start, &mut end);
-        buffer.insert(&mut start, &value);
-        buffer.end_user_action();
-        self.state.borrow_mut().render.writing = false;
-        self.note_text_edit(&path, false);
+        self.replace_all_text(&buffer, &next);
+        self.note_text_edit(path, false);
         // Синхронизировать текст ячеек во втором поле.
         self.sync_table_cell_entries(table, row, col, value.trim());
+    }
+
+    /// Перенести набранное в активной ячейке в буфер `path`, не выходя из неё.
+    pub(super) fn flush_table_cell(&self, path: &Path) {
+        if self.focused_path().as_deref() != Some(path) {
+            return;
+        }
+        let Some((table, row, col)) = self.focused_table_cell() else {
+            return;
+        };
+        self.commit_active_cell(table, row, col);
+        let buffer = self
+            .state
+            .borrow()
+            .buffers
+            .get(path)
+            .map(|entry| entry.buffer.clone());
+        if let Some(buffer) = buffer {
+            self.recover_table_cover(&buffer);
+        }
+    }
+
+    /// Показать версию файла с диска, заменив только отличающийся кусок.
+    /// Курсор остаётся у своего текста, а если тот заменён — на той же строке.
+    pub(super) fn replace_from_disk(&self, buffer: &sourceview5::Buffer, next: &str) {
+        let text = buffer_text_of(buffer);
+        let (from, old_to, _) = changed_span(&text, next);
+        let cursor = buffer.iter_at_mark(&buffer.get_insert());
+        let (line, column) = (cursor.line(), cursor.line_offset());
+        let at = file_byte_at_iter(&buffer.clone().upcast(), &cursor);
+        self.suspend_cursor_paint(true);
+        self.replace_all_text(buffer, next);
+        if (from..=old_to).contains(&at) {
+            let mut iter = buffer.iter_at_line(line).unwrap_or(buffer.end_iter());
+            let mut end = iter;
+            if !end.ends_line() {
+                end.forward_to_line_end();
+            }
+            iter.forward_chars(column.min(end.line_offset()));
+            buffer.place_cursor(&iter);
+        }
+        self.suspend_cursor_paint(false);
+    }
+
+    /// Убрать оформление Markdown: файл сохранён под другим именем.
+    pub(super) fn forget_render_tags(&self, path: &Path) {
+        let buffer = self
+            .state
+            .borrow()
+            .buffers
+            .get(path)
+            .map(|entry| entry.buffer.clone());
+        if let Some(buffer) = buffer {
+            clear_render_tags(&buffer);
+        }
+    }
+
+    /// Масштаб текста держится на теге, а тег не растёт, когда печатают в
+    /// самом начале или в конце: новый текст выходил прежнего размера.
+    pub(super) fn extend_zoom_tag(&self, buffer: &sourceview5::Buffer) {
+        let Some(tag) = buffer.tag_table().lookup(TAG_ZOOM) else {
+            return;
+        };
+        let mut last = buffer.end_iter();
+        if last.backward_char() && !last.has_tag(&tag) && last.child_anchor().is_none() {
+            let mut from = last;
+            let hidden = buffer.tag_table().lookup(TAG_TABLE);
+            if !hidden.is_some_and(|hidden| last.has_tag(&hidden)) {
+                from.backward_to_tag_toggle(Some(&tag));
+                buffer.apply_tag(&tag, &from, &buffer.end_iter());
+            }
+        }
+        let first = buffer.start_iter();
+        if !first.has_tag(&tag) && first.child_anchor().is_none() {
+            let hidden = buffer.tag_table().lookup(TAG_TABLE);
+            if !hidden.is_some_and(|hidden| first.has_tag(&hidden)) {
+                let mut to = first;
+                to.forward_to_tag_toggle(Some(&tag));
+                buffer.apply_tag(&tag, &first, &to);
+            }
+        }
     }
 
     pub(super) fn table_add_row(&self, path: PathBuf, table: usize) {
@@ -1017,6 +1079,12 @@ impl Ctx {
         else {
             return;
         };
+        // Сначала закрыть активную ячейку: иначе её текст записывался потом по
+        // старым номерам в уже сдвинутую таблицу, поверх соседней ячейки, а
+        // сетка не перерисовывалась.
+        if self.any_table_cell_focused() {
+            self.deactivate_table_cells();
+        }
         let text = buffer_text_of(&buffer);
         let Some(next) = edit(&text) else {
             self.set_status("Так таблицу изменить нельзя");
@@ -1052,13 +1120,18 @@ impl Ctx {
         popover.add_css_class("context-menu");
         popover.set_parent(anchor);
         popover.set_has_arrow(true);
+        // Слабая ссылка: кнопка внутри меню держала само меню, и оно
+        // оставалось в памяти навсегда.
+        let weak = popover.downgrade();
         let menu = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         let add = |title: &str, on: Box<dyn Fn()>| {
             let row_btn = menu_row(title);
-            let popover_close = popover.clone();
+            let popover_close = weak.clone();
             row_btn.connect_clicked(move |_| {
+                if let Some(popover) = popover_close.upgrade() {
+                    popover.popdown();
+                }
                 on();
-                popover_close.popdown();
             });
             menu.append(&row_btn);
         };
@@ -1106,11 +1179,23 @@ impl Ctx {
     }
 
     fn sync_table_cell_entries(&self, table: usize, row: usize, col: usize, value: &str) {
-        let state = self.state.borrow();
-        let Some(live) = state.render.tables.iter().find(|item| item.index == table) else {
-            return;
+        // Поле, в котором печатают, не трогаем: пропал бы пробел в конце слова.
+        let typing = self.focused_table_cell() == Some((table, row, col));
+        let pane = self.focused_index();
+        let grids = {
+            let state = self.state.borrow();
+            let Some(live) = state.render.tables.iter().find(|item| item.index == table) else {
+                return;
+            };
+            live.grids.clone()
         };
-        for grid in live.grids.iter().flatten() {
+        for (index, grid) in grids.iter().enumerate() {
+            if typing && index == pane {
+                continue;
+            }
+            let Some(grid) = grid else {
+                continue;
+            };
             let Some(cell) = grid.child_at(col as i32, row as i32) else {
                 continue;
             };
@@ -1129,7 +1214,7 @@ impl Ctx {
     /// Заменить текст буфера на `next`, переписав только отличающийся кусок.
     /// `set_text` стирал всю историю отмены, и Ctrl+Z после вставки строки
     /// или колонки таблицы переставал работать.
-    fn replace_all_text(&self, buffer: &sourceview5::Buffer, next: &str) {
+    pub(super) fn replace_all_text(&self, buffer: &sourceview5::Buffer, next: &str) {
         let text = buffer_text_of(buffer);
         let (from, old_to, new_to) = changed_span(&text, next);
         if from == old_to && from == new_to {
@@ -1155,7 +1240,11 @@ impl Ctx {
     }
 
     fn lock_source_input(&self, lock: bool) {
-        let allow = self.state.borrow().view_mode == ViewMode::Edit && !lock;
+        let allow = self.state.borrow().view_mode == ViewMode::Edit
+            && !lock
+            && self
+                .focused_path()
+                .is_some_and(|path| text_workspace::kind::is_text(&path));
         for view in &self.widgets.views {
             view.set_editable(allow);
             view.set_cursor_visible(allow);
@@ -1206,6 +1295,18 @@ impl Ctx {
             self.state.borrow_mut().render.cell_typing = false;
             self.set_cell_range(&entry, n, n);
         }
+    }
+
+    /// Щелчок по ячейке забирает сама ячейка, и панель под ней не получала
+    /// фокус: правка открывалась в другой панели с тем же файлом.
+    fn focus_pane_of_cell(&self, pane: usize) {
+        if self.focused_index() == pane || !self.state.borrow().session.split {
+            return;
+        }
+        if self.any_table_cell_focused() {
+            self.deactivate_table_cells();
+        }
+        self.state.borrow_mut().session.focused_pane = pane;
     }
 
     fn on_table_cell_click(
@@ -1301,8 +1402,7 @@ impl Ctx {
         let Some(entry) = self.table_entry(table, row, col) else {
             return;
         };
-        let text = tables::escape_cell_pipes(&entry.text());
-        self.commit_table_cell(path, table, row, col, format!(" {text} "));
+        self.commit_table_cell(&path, table, row, col, &entry.text());
     }
 
     fn table_entry(&self, table: usize, row: usize, col: usize) -> Option<gtk4::Entry> {
@@ -1680,6 +1780,24 @@ impl Ctx {
         entry.set_text(&next);
         self.state.borrow_mut().render.cell_typing = true;
         self.set_cell_range(entry, pos, pos);
+    }
+
+    pub(super) fn select_cell_text(&self) {
+        if let Some(entry) = self.active_cell_entry() {
+            self.state.borrow_mut().render.cell_typing = true;
+            self.set_cell_range(&entry, chars_of(&entry), 0);
+        }
+    }
+
+    /// Вернуть фокус в активную ячейку. `false` — активной ячейки нет.
+    pub(super) fn focus_active_cell(&self) -> bool {
+        let Some(entry) = self.active_cell_entry() else {
+            return false;
+        };
+        entry.set_can_focus(true);
+        entry.grab_focus_without_selecting();
+        self.apply_cell_cursor(&entry);
+        true
     }
 
     fn clear_cell_history(&self) {
@@ -2143,7 +2261,6 @@ impl Ctx {
 
         paint_tags(buffer, &text, &spans, cursor_line);
 
-        let cursor_range = line_byte_range(&text, cursor_line);
         let mut placements: Vec<Placement> = md_tables
             .iter()
             .enumerate()
@@ -2154,12 +2271,12 @@ impl Ctx {
             .collect();
         for span in &spans {
             if let MarkKind::Image { dest } = &span.kind {
-                if !line_contains(cursor_range, span.start) {
-                    placements.push(Placement::Image {
-                        start: span.start,
-                        dest: dest.clone(),
-                    });
-                }
+                // И на строке курсора тоже: иначе картинка, рядом с которой
+                // стоял курсор, потом не появлялась, а её строка пустела.
+                placements.push(Placement::Image {
+                    start: span.start,
+                    dest: dest.clone(),
+                });
             }
         }
         placements.sort_by_key(|item| std::cmp::Reverse(item.start()));
@@ -2285,8 +2402,8 @@ impl Ctx {
             split && self.pane_shows(1, buffer),
         ];
         let grids = [
-            wanted[0].then(|| build_table_grid(self, path, table, index)),
-            wanted[1].then(|| build_table_grid(self, path, table, index)),
+            wanted[0].then(|| build_table_grid(self, path, table, index, 0)),
+            wanted[1].then(|| build_table_grid(self, path, table, index, 1)),
         ];
         for (pane, grid) in grids.iter().enumerate() {
             let Some(grid) = grid else {
@@ -2383,7 +2500,13 @@ impl Placement {
     }
 }
 
-fn build_table_grid(ctx: &Ctx, path: &Path, table: &MdTable, table_index: usize) -> gtk4::Grid {
+fn build_table_grid(
+    ctx: &Ctx,
+    path: &Path,
+    table: &MdTable,
+    table_index: usize,
+    pane: usize,
+) -> gtk4::Grid {
     let _prof = crate::ui::prof::span("build_table_grid");
     let grid = gtk4::Grid::new();
     grid.add_css_class("tw-md-table");
@@ -2439,6 +2562,7 @@ fn build_table_grid(ctx: &Ctx, path: &Path, table: &MdTable, table_index: usize)
             grab.set_button(1);
             grab.set_propagation_phase(gtk4::PropagationPhase::Capture);
             grab.connect_pressed(move |gesture, n_press, x, y| {
+                ctx_cell.focus_pane_of_cell(pane);
                 ctx_cell.on_table_cell_click(table_index, row, col, x, y, n_press);
                 gesture.set_state(gtk4::EventSequenceState::Claimed);
             });
@@ -2455,6 +2579,7 @@ fn build_table_grid(ctx: &Ctx, path: &Path, table: &MdTable, table_index: usize)
                 let Some(anchor) = gesture.widget() else {
                     return;
                 };
+                ctx_menu.focus_pane_of_cell(pane);
                 ctx_menu.show_table_menu(&anchor, path_menu.clone(), table_index, row, col);
             });
             overlay.add_controller(right);
@@ -2499,10 +2624,18 @@ fn ensure_cell_entry(
     }
     gtk4::prelude::EditableExt::set_alignment(&entry, label.xalign());
     let shown = label.clone();
+    let ctx_changed = ctx.clone();
     entry.connect_changed(move |entry| {
         let text = entry.text();
         if shown.text() != text {
             shown.set_text(&text);
+            // Набор в ячейке — тоже правка файла: отметить его изменённым и
+            // запланировать автосохранение, не дожидаясь выхода из ячейки.
+            if ctx_changed.focused_table_cell() == Some((table_index, row, col)) {
+                if let Some(path) = ctx_changed.focused_path() {
+                    ctx_changed.note_text_edit(&path, false);
+                }
+            }
         }
     });
     let ctx_alloc = ctx.clone();
@@ -3352,19 +3485,17 @@ fn cell_caret_pixel_x(entry: &gtk4::Entry, index: i32) -> i32 {
 }
 
 fn grid_columns(grid: &gtk4::Grid) -> usize {
-    let mut cols = 0usize;
-    while grid.child_at(cols as i32, 0).is_some() && cols < 64 {
-        cols += 1;
-    }
-    cols
+    grid.last_child()
+        .map(|cell| grid.query_child(&cell).0 as usize + 1)
+        .unwrap_or(0)
 }
 
+/// Ячейки добавляются по порядку, поэтому последняя стоит в последней строке
+/// и последней колонке. Прежний счёт останавливался на 256 строках.
 fn grid_rows(grid: &gtk4::Grid) -> usize {
-    let mut rows = 0usize;
-    while grid.child_at(0, rows as i32).is_some() && rows < 256 {
-        rows += 1;
-    }
-    rows
+    grid.last_child()
+        .map(|cell| grid.query_child(&cell).1 as usize + 1)
+        .unwrap_or(0)
 }
 
 #[derive(Clone, Copy)]

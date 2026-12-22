@@ -660,3 +660,13 @@ mod tests {
         assert!(!next.contains("[[note]]"));
     }
 }
+
+// ВРЕМЕННО: до слияния библиотечной ветки.
+pub fn set_cell(source: &str, table: usize, row: usize, col: usize, value: &str) -> Option<String> {
+    let cell = parse_tables(source).get(table)?.cell(row, col)?.clone();
+    let value = escape_cell_pipes(value.trim());
+    if cell.text.trim() == value {
+        return None;
+    }
+    Some(format!("{} {value} {}", &source[..cell.start], &source[cell.end..]))
+}

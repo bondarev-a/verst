@@ -175,7 +175,7 @@ pub fn prof_mark_main() {
     prof::mark_main();
 }
 use lists::ListRows;
-use render::RenderState;
+use render::{CellClip, RenderState};
 use support::*;
 
 pub(super) const AUTOSAVE_MS: u64 = 800;
@@ -286,6 +286,8 @@ pub(super) struct State {
     /// Строка, на которой переключение режима оставило предпросмотр. Если
     /// страницу не прокручивали, курсор в редакторе остаётся на месте.
     mode_line: Option<u32>,
+    /// Поле, где был фокус до открытия меню: команды правки относятся к нему.
+    last_focus: glib::WeakRef<gtk4::Widget>,
     side_tick: u64,
     /// Растёт, когда меняется то, от чего зависят ссылки: индекс, граф
     /// чужого пина, активный пин. Кеши ссылок с другим значением устарели.
@@ -1209,6 +1211,7 @@ impl Ctx {
                 preview_loading: false,
                 preview_load: 0,
                 mode_line: None,
+                last_focus: glib::WeakRef::new(),
                 side_tick: 0,
                 links_gen: 0,
             })),
@@ -1269,15 +1272,9 @@ impl Ctx {
         self.action(app, "quit", |ctx| ctx.widgets.window.close());
         self.action(app, "undo", |ctx| ctx.edit_undo());
         self.action(app, "redo", |ctx| ctx.edit_redo());
-        self.action(app, "cut", |ctx| ctx.focused_view().emit_cut_clipboard());
-        self.action(app, "copy", |ctx| {
-            if !ctx.copy_focused_tree_path() {
-                ctx.focused_view().emit_copy_clipboard();
-            }
-        });
-        self.action(app, "paste", |ctx| {
-            ctx.focused_view().emit_paste_clipboard()
-        });
+        self.action(app, "cut", |ctx| ctx.edit_clipboard(CellClip::Cut));
+        self.action(app, "copy", |ctx| ctx.edit_clipboard(CellClip::Copy));
+        self.action(app, "paste", |ctx| ctx.edit_clipboard(CellClip::Paste));
         self.action(app, "select_all", |ctx| ctx.edit_select_all());
         self.action(app, "table_add_column", |ctx| ctx.add_table_column());
         self.action(app, "back", |ctx| ctx.shift_history(true));
@@ -1308,6 +1305,8 @@ impl Ctx {
         self.action(app, "text_zoom_out", |ctx| ctx.bump_text_zoom(-1));
         self.action(app, "search", |ctx| ctx.show_panel("search"));
         self.action(app, "find", |ctx| ctx.show_find());
+        self.action(app, "find_next", |ctx| ctx.find_again(true));
+        self.action(app, "find_previous", |ctx| ctx.find_again(false));
         self.action(app, "quick_open", |ctx| ctx.quick_open());
         self.action(app, "reveal_disk", |ctx| {
             ctx.reveal_focused(TreePlace::Disk)
@@ -1411,13 +1410,22 @@ impl Ctx {
         let ctx = self.clone();
         // Правки за последние AUTOSAVE_MS ещё не записаны. Если записать не
         // удалось, окно не закрывается; повторное закрытие — без сохранения.
-        let refused = Rc::new(Cell::new(false));
+        // Помним, о каких файлах уже предупредили: отказ, случившийся позже
+        // с другим файлом, снова предупреждает.
+        let warned = Rc::new(RefCell::new(Vec::<PathBuf>::new()));
         self.widgets.window.connect_close_request(move |_| {
             let failed = ctx.write_all_dirty();
             ctx.save_session_now();
-            if failed.is_empty() || refused.replace(true) {
+            let known = failed.iter().all(|path| warned.borrow().contains(path));
+            if failed.is_empty() || known {
                 return glib::Propagation::Proceed;
             }
+            *warned.borrow_mut() = failed.clone();
+            // Предупреждение действует недолго: закрытие через час — новое.
+            let forget = warned.clone();
+            glib::timeout_add_local_once(Duration::from_secs(60), move || {
+                forget.borrow_mut().clear();
+            });
             let names: Vec<String> = failed.iter().map(|p| p.display().to_string()).collect();
             ctx.set_status(&format!(
                 "Не удалось записать: {}. Закройте окно ещё раз, чтобы выйти без сохранения.",
@@ -1425,6 +1433,19 @@ impl Ctx {
             ));
             glib::Propagation::Stop
         });
+        let ctx = self.clone();
+        self.widgets
+            .window
+            .connect_notify_local(Some("focus-widget"), move |window, _| {
+                let Some(focus) = gtk4::prelude::RootExt::focus(window) else {
+                    return;
+                };
+                let menu = focus.is_ancestor(&ctx.widgets.menubar)
+                    || focus.ancestor(gtk4::PopoverMenu::static_type()).is_some();
+                if !menu {
+                    ctx.state.borrow().last_focus.set(Some(&focus));
+                }
+            });
         let ctx = self.clone();
         self.widgets
             .window
@@ -1702,6 +1723,21 @@ impl Ctx {
             glib::Propagation::Proceed
         });
         self.widgets.content_stack.add_controller(click);
+        for view in &self.widgets.views {
+            let ctx = self.clone();
+            let keys = gtk4::EventControllerKey::new();
+            keys.connect_key_pressed(move |_, key, _, modifier| {
+                let typed = key.to_unicode().is_some_and(|c| !c.is_control())
+                    && !modifier.intersects(
+                        gtk4::gdk::ModifierType::CONTROL_MASK | gtk4::gdk::ModifierType::ALT_MASK,
+                    );
+                if typed && ctx.focused_path().is_none() {
+                    ctx.set_status("Откройте файл или создайте заметку: без файла текст не сохранится");
+                }
+                glib::Propagation::Proceed
+            });
+            view.add_controller(keys);
+        }
 
         let ctx = self.clone();
         self.widgets
@@ -1886,12 +1922,14 @@ impl Ctx {
             .connect_activate(move |_| ctx.find_move(true));
         let ctx = self.clone();
         let find_keys = gtk4::EventControllerKey::new();
+        // Раньше самого поля: оно забирало Shift+Enter и искало вперёд.
+        find_keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
         find_keys.connect_key_pressed(move |_, key, _, modifier| {
             if key == gtk4::gdk::Key::Escape {
                 ctx.hide_find();
                 return glib::Propagation::Stop;
             }
-            if key == gtk4::gdk::Key::Return
+            if matches!(key, gtk4::gdk::Key::Return | gtk4::gdk::Key::KP_Enter)
                 && modifier.contains(gtk4::gdk::ModifierType::SHIFT_MASK)
             {
                 ctx.find_move(false);
@@ -2648,6 +2686,10 @@ impl Ctx {
     }
 
     fn toggle_split(&self) {
+        // Таблицы сейчас пересоберутся: набранное в ячейке — в текст.
+        if self.any_table_cell_focused() {
+            self.deactivate_table_cells();
+        }
         let split = !self.state.borrow().session.split;
         self.state.borrow_mut().session.split = split;
         self.widgets.second_scroll.set_visible(split);
@@ -3033,7 +3075,10 @@ impl Ctx {
         }
         let mode = self.state.borrow().view_mode;
         let show_preview = self.preview_page_shown();
-        let editable = mode == ViewMode::Edit && !self.any_table_cell_focused();
+        // Без открытого текстового файла набранное никуда не сохранится.
+        let editable = mode == ViewMode::Edit
+            && !self.any_table_cell_focused()
+            && path.as_deref().is_some_and(kind::is_text);
         for view in &self.widgets.views {
             view.set_editable(editable);
             view.set_cursor_visible(editable);
@@ -4386,10 +4431,36 @@ impl Ctx {
 
     fn hide_find(&self) {
         self.widgets.find_bar.set_visible(false);
-        self.focused_view().grab_focus();
+        if !self.focus_active_cell() {
+            self.focused_view().grab_focus();
+        }
+    }
+
+    /// F3 и Shift+F3: продолжить поиск, не возвращаясь в строку поиска.
+    fn find_again(&self, forward: bool) {
+        if self.widgets.find_entry.text().is_empty() {
+            self.show_find();
+            return;
+        }
+        if self.state.borrow().view_mode != ViewMode::Edit || self.state.borrow().browsing {
+            self.show_find();
+            return;
+        }
+        self.find_move(forward);
     }
 
     fn find_move(&self, forward: bool) {
+        // Пока ищут из строки поиска, фокус остаётся в ней. Раньше он уходил
+        // в текст, где найденное слово выделено, и следующий Enter его стирал.
+        let typing = gtk4::prelude::RootExt::focus(&self.widgets.window)
+            .is_some_and(|focus| focus.is_ancestor(&self.widgets.find_entry));
+        self.find_step(forward);
+        if typing {
+            self.widgets.find_entry.grab_focus();
+        }
+    }
+
+    fn find_step(&self, forward: bool) {
         let query = self.widgets.find_entry.text().to_string();
         if query.is_empty() {
             return;

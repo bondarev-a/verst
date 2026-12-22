@@ -4,12 +4,25 @@ use gio::prelude::ListModelExt;
 use gtk4::gio;
 use gtk4::prelude::*;
 use sourceview5::prelude::{BufferExt, ViewExt};
+use webkit6::prelude::WebViewExt;
 
 use text_workspace::session::ViewMode;
 use text_workspace::{editor, places, session};
 
+use super::render::CellClip;
 use super::support::{anchor_line_at, buffer_text_of, scroll_top_for_line, scrolled_of};
 use super::{Ctx, State};
+
+/// Место, на которое действуют «Копировать», «Отменить» и другие команды правки.
+enum EditSpot {
+    /// Поле ввода или выделяемая подпись вне документа.
+    Field(gtk4::Widget),
+    /// Страница предпросмотра.
+    Page,
+    /// Активная ячейка таблицы.
+    Cell,
+    Document,
+}
 
 impl Ctx {
     pub(super) fn preview_focused(&self) -> bool {
@@ -141,10 +154,96 @@ impl Ctx {
         self.widgets.views[self.focused_index()].clone()
     }
 
-    pub(super) fn edit_undo(&self) {
+    /// Куда направить сочетание правки. Сочетания приложения GTK обрабатывает
+    /// раньше виджетов, поэтому без этой проверки Ctrl+A и буква в строке
+    /// поиска заменяли весь документ.
+    fn edit_spot(&self) -> EditSpot {
+        let focus = gtk4::prelude::RootExt::focus(&self.widgets.window);
+        // Команда из меню: фокус ещё в меню, важно место до него.
+        let in_menu = |widget: &gtk4::Widget| {
+            widget.is_ancestor(&self.widgets.menubar)
+                || widget.ancestor(gtk4::PopoverMenu::static_type()).is_some()
+        };
+        let focus = match focus {
+            Some(widget) if !in_menu(&widget) => Some(widget),
+            _ => self.state.borrow().last_focus.upgrade(),
+        };
+        if let Some(focus) = focus {
+            let is_view = self
+                .widgets
+                .views
+                .iter()
+                .any(|view| *view.upcast_ref::<gtk4::Widget>() == focus);
+            let in_view = self.widgets.views.iter().any(|view| focus.is_ancestor(view));
+            let page = &self.widgets.preview;
+            if focus == *page.upcast_ref::<gtk4::Widget>() || focus.is_ancestor(page) {
+                return EditSpot::Page;
+            }
+            if !is_view && !in_view {
+                let text = focus.is::<gtk4::Text>()
+                    || focus.is::<gtk4::TextView>()
+                    || focus.downcast_ref::<gtk4::Label>().is_some_and(|l| l.is_selectable());
+                if text {
+                    return EditSpot::Field(focus);
+                }
+            }
+        }
         if self.focused_table_cell().is_some() {
-            self.undo_cell_text();
+            return EditSpot::Cell;
+        }
+        if self.state.borrow().view_mode == ViewMode::Edit && !self.state.borrow().browsing {
+            EditSpot::Document
+        } else {
+            EditSpot::Page
+        }
+    }
+
+    pub(super) fn edit_clipboard(&self, action: CellClip) {
+        if matches!(action, CellClip::Copy) && self.copy_focused_tree_path() {
             return;
+        }
+        match self.edit_spot() {
+            EditSpot::Field(widget) => {
+                let name = match action {
+                    CellClip::Copy => "clipboard.copy",
+                    CellClip::Cut => "clipboard.cut",
+                    CellClip::Paste => "clipboard.paste",
+                };
+                let _ = widget.activate_action(name, None);
+            }
+            EditSpot::Page => {
+                if matches!(action, CellClip::Copy) {
+                    self.widgets.preview.execute_editing_command("Copy");
+                }
+            }
+            EditSpot::Cell => {
+                if let Some(entry) = self.active_cell_entry() {
+                    self.cell_clipboard(&entry, action);
+                }
+            }
+            EditSpot::Document => {
+                let view = self.focused_view();
+                match action {
+                    CellClip::Copy => view.emit_copy_clipboard(),
+                    CellClip::Cut => view.emit_cut_clipboard(),
+                    CellClip::Paste => view.emit_paste_clipboard(),
+                }
+            }
+        }
+    }
+
+    pub(super) fn edit_undo(&self) {
+        match self.edit_spot() {
+            EditSpot::Field(widget) => {
+                let _ = widget.activate_action("text.undo", None);
+                return;
+            }
+            EditSpot::Page => return,
+            EditSpot::Cell => {
+                self.undo_cell_text();
+                return;
+            }
+            EditSpot::Document => {}
         }
         let buffer = self.focused_view().buffer();
         if !buffer.can_undo() {
@@ -157,9 +256,17 @@ impl Ctx {
     }
 
     pub(super) fn edit_redo(&self) {
-        if self.focused_table_cell().is_some() {
-            self.redo_cell_text();
-            return;
+        match self.edit_spot() {
+            EditSpot::Field(widget) => {
+                let _ = widget.activate_action("text.redo", None);
+                return;
+            }
+            EditSpot::Page => return,
+            EditSpot::Cell => {
+                self.redo_cell_text();
+                return;
+            }
+            EditSpot::Document => {}
         }
         let buffer = self.focused_view().buffer();
         if !buffer.can_redo() {
@@ -172,6 +279,21 @@ impl Ctx {
     }
 
     pub(super) fn edit_select_all(&self) {
+        match self.edit_spot() {
+            EditSpot::Field(widget) => {
+                let _ = widget.activate_action("selection.select-all", None);
+                return;
+            }
+            EditSpot::Page => {
+                self.widgets.preview.execute_editing_command("SelectAll");
+                return;
+            }
+            EditSpot::Cell => {
+                self.select_cell_text();
+                return;
+            }
+            EditSpot::Document => {}
+        }
         let buffer = self.focused_view().buffer();
         let start = buffer.start_iter();
         let end = buffer.end_iter();

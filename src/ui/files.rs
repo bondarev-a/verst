@@ -184,6 +184,8 @@ impl Ctx {
         let text = read_text(path)?;
         let buffer = sourceview5::Buffer::new(None);
         buffer.set_text(&text);
+        // set_text оставляет курсор в конце, а на экране начало файла.
+        buffer.place_cursor(&buffer.start_iter());
         buffer.set_enable_undo(true);
         self.apply_language(&buffer, path);
         self.apply_scheme(&buffer);
@@ -201,10 +203,11 @@ impl Ctx {
                 bump.set(bump.get().wrapping_add(1));
             }
         });
-        buffer.connect_changed(move |_| {
+        buffer.connect_changed(move |changed| {
             if ctx.state.borrow().loading || ctx.state.borrow().render.writing {
                 return;
             }
+            ctx.extend_zoom_tag(changed);
             let watch = watch_id.borrow().clone();
             ctx.note_text_edit(&watch, true);
         });
@@ -297,6 +300,7 @@ impl Ctx {
             self.write_file(source, false);
             return;
         }
+        self.flush_table_cell(source);
         if self
             .state
             .borrow()
@@ -334,6 +338,9 @@ impl Ctx {
                 id.remove();
             }
         }
+        // Таблицы, картинки и спрятанная разметка привязаны к прежнему пути.
+        self.drop_render_for_path(source);
+        self.forget_render_tags(source);
         let Some(mut entry) = self.state.borrow_mut().buffers.remove(source) else {
             self.open_file(dest.to_path_buf(), true);
             self.set_status(&format!("Сохранено как {}", dest.display()));
@@ -461,6 +468,9 @@ impl Ctx {
     /// Записать буфер в файл. `false` — запись не удалась, текст есть только в памяти.
     pub(super) fn write_file(&self, path: &Path, from_autosave: bool) -> bool {
         let _prof = crate::ui::prof::span("write_file");
+        // Набранное в активной ячейке ещё не в тексте: раньше Ctrl+S писал
+        // «Сохранено», а на диске оставался старый текст.
+        self.flush_table_cell(path);
         let Some(text) = self.buffer_text(path) else {
             return true;
         };
@@ -552,6 +562,7 @@ impl Ctx {
 
     pub(super) fn on_disk_changed(&self, path: &Path) {
         let _prof = crate::ui::prof::span("on_disk_changed");
+        self.flush_table_cell(path);
         if self.state.borrow().conflict.is_some() {
             let mut state = self.state.borrow_mut();
             if !state.conflict_queue.iter().any(|queued| queued == path) {
@@ -631,16 +642,20 @@ impl Ctx {
         else {
             return;
         };
-        // Таблицы и картинки держатся на якорях в тексте; set_text их удаляет.
-        self.drop_render_for_path(path);
+        if self.focused_path().as_deref() == Some(path) && self.any_table_cell_focused() {
+            self.deactivate_table_cells();
+        }
+        // Заменяется только отличающийся кусок. set_text уводил курсор в
+        // конец файла, а экран в начало, и стирал историю отмены.
         self.state.borrow_mut().loading = true;
-        buffer.set_text(text);
+        self.replace_from_disk(&buffer, text);
         self.state.borrow_mut().loading = false;
         if let Some(entry) = self.state.borrow_mut().buffers.get_mut(path) {
             entry.dirty = false;
             entry.last_saved = text.to_string();
             entry.acked_external = None;
         }
+        self.apply_text_zoom_tags();
         self.refresh_open_list();
         self.follow_focus();
         self.set_status("Файл перечитан с диска");
